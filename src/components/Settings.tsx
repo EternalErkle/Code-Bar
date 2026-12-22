@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { type LocaleSetting, useAppI18n } from "../i18n";
+import { IntegrationHealth } from "./settings/IntegrationHealth";
 import { useSettingsStore, type ThemeMode, type SplitWidgetCanvasItem, isGlassTheme } from "../store/settingsStore";
 
 const C = {
@@ -433,9 +434,9 @@ function SystemTab() {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke<string>("set_notifications_and_hooks_enabled", { enabled: nextEnabled });
-      await refreshIntegrationStatus();
     } catch {
     } finally {
+      await refreshIntegrationStatus();
       setIntegrationBusy(false);
     }
   };
@@ -490,6 +491,7 @@ function SystemTab() {
             labelStyle={{ fontSize: 14, fontWeight: 600 }}
           />
         </div>
+        <IntegrationHealth enabled={integrationStatus?.enabled} />
       </div>
     </div>
   );

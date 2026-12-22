@@ -6,7 +6,10 @@ import { CSS } from "@dnd-kit/utilities";
 import { useAppI18n } from "../i18n";
 import { NewSessionForm } from "./NewSessionForm";
 import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
+import { restartAndResume } from "../services/projectContext";
+import { hasNativeResumeBinding } from "../services/runnerCommands";
 import { refreshMissingFolders } from "../services/sessionLifecycle";
+import { contextStateOf, useProjectStore } from "../store/projectStore";
 import { ClaudeSession, SessionStatus, orderWorkspaceSessions, useSessionStore } from "../store/sessionStore";
 import { useWorkspaceStore, getWorkspaceColor } from "../store/workspaceStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
@@ -78,6 +81,50 @@ const ExpandIcon = () => (
 function StatusDot({ status }: { status: SessionStatus }) {
   const { dotColor } = STATUS_CONFIG[status];
   return <div style={{ width: 8, height: 8, borderRadius: "50%", background: dotColor, flexShrink: 0 }} />;
+}
+
+/// Shown on a running session whose project context changed, or could not be used at all.
+function ContextNotice({ session }: { session: ClaudeSession }) {
+  const { t, i18n } = useAppI18n();
+  const state = useProjectStore((s) => contextStateOf(session, s));
+  const error = useProjectStore((s) => s.applied[session.id]?.error);
+  if (state === "current") return null;
+
+  const canResume = hasNativeResumeBinding(session);
+  const blocked = session.status === "running" ? "projects.restartBusy" : canResume ? null : "projects.restartUnbound";
+  const errorKey = `projects.errors.${error?.code}`;
+  const hint = state === "stale"
+    ? t("projects.staleHint")
+    : [t(i18n.exists(errorKey) ? errorKey : "projects.errors.io"), error?.detail].filter(Boolean).join("\n");
+  return (
+    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 3, fontSize: 10 }}>
+      <span role="status" title={hint} style={{ color: "var(--ci-yellow-dark)", fontWeight: 600 }}>
+        {t(state === "stale" ? "projects.stale" : "projects.notApplied")}
+      </span>
+      <button
+        type="button"
+        disabled={!!blocked}
+        title={blocked ? t(blocked) : undefined}
+        onPointerDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          restartAndResume(session.id).catch((e) => console.warn("[projects] restart failed:", e));
+        }}
+        style={{
+          background: "none",
+          border: "none",
+          padding: 0,
+          fontSize: 10,
+          fontWeight: 600,
+          color: blocked ? "var(--ci-text-dim)" : "var(--ci-accent)",
+          cursor: blocked ? "default" : "pointer",
+        }}
+      >
+        {t("projects.restart")}
+      </button>
+    </div>
+  );
 }
 
 // ── Session 卡片 ─────────────────────────────────────────────
@@ -251,6 +298,7 @@ const SessionCard = memo(function SessionCard({
             <span style={{ fontFamily: "monospace" }}>⎇ s-{session.id}</span>
           </p>
         ) : null)}
+        <ContextNotice session={session} />
       </div>
 
         <div style={{
@@ -374,7 +422,7 @@ export function SessionList() {
     activeSessionId,
     expandedSessionId,
     sessionOrderByWorkspace,
-    reorderWorkspaceSessionsByVisibleMove,
+    reorderWorkspaceSessionsByVisibleMove,
   } = useSessionStore(
     useShallow((s) => ({
       sessions: s.sessions,

@@ -843,6 +843,32 @@ pub async fn find_missing_folders(paths: Vec<String>) -> Result<Vec<String>, Wor
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use super::*;
+
+    pub fn run_git(dir: &Path, args: &[&str]) -> String {
+        git(dir, args).unwrap_or_else(|error| panic!("git {args:?}: {error:?}"))
+    }
+
+    /// Preflight and removal of a session's worktree and branch, as the commands run them.
+    pub fn remove_session_worktree(repo: &Path, worktree: &str, branch: &str) -> Result<(), WorktreeError> {
+        let target = RemovalTarget {
+            session_id: "1".into(),
+            repo_path: repo.to_string_lossy().to_string(),
+            worktree_path: worktree.to_string(),
+            branch: Some(branch.to_string()),
+            base_branch: None,
+        };
+        let acknowledged = inspect_work(&target)?;
+        remove_worktree(&RemoveWorktreeInput {
+            target,
+            delete_branch: true,
+            acknowledged,
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isSameFolder } from "./paths";
+import { deleteProjectContext, recordClosedSession } from "./projectContext";
 import { sanitizeRunnerConfig, useSettingsStore } from "../store/settingsStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
-import { useWorkspaceStore, type Workspace } from "../store/workspaceStore";
+import { projectRepos, useWorkspaceStore, type Workspace } from "../store/workspaceStore";
 
 const inTauri = () => "__TAURI_INTERNALS__" in window;
 
@@ -42,12 +44,22 @@ export async function loadRepoOptions(repoPath: string): Promise<RepoOptions> {
   return invoke<RepoOptions>("list_repo_options", { repoPath });
 }
 
-export function isSameFolder(a: string, b: string): boolean {
-  const normalize = (path: string) => {
-    const unified = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-    return /^[a-z]:/i.test(unified) ? unified.toLowerCase() : unified;
-  };
-  return normalize(a) === normalize(b);
+/// One entry per repository, as the backend expects its list of workspaces.
+export function repoInputs(workspaces: Workspace[]) {
+  return workspaces.flatMap((workspace) =>
+    projectRepos(workspace).map((workspacePath) => ({ workspaceId: workspace.id, workspacePath }))
+  );
+}
+
+/// Let Claude work in the folder and forget that it was ever removed from this project.
+export async function registerRepo(workspaceId: string, path: string): Promise<void> {
+  await invoke("clear_deleted_items", {
+    sessionIds: [],
+    workspaceIds: [],
+    sessionRefs: [],
+    workspaceRefs: [{ workspaceId, path }],
+  }).catch(warn("clearing the deletion record"));
+  await invoke("trust_workspace", { path }).catch(warn("trusting the folder"));
 }
 
 // ── Creation ─────────────────────────────────────────────────
@@ -70,10 +82,7 @@ async function reserveSessionId(): Promise<string> {
   const existingSessionIds = useSessionStore.getState().sessions.map((session) => session.id);
   if (inTauri()) {
     return invoke<string>("reserve_session_id", {
-      workspaces: useWorkspaceStore.getState().workspaces.map((workspace) => ({
-        workspaceId: workspace.id,
-        workspacePath: workspace.path,
-      })),
+      workspaces: repoInputs(useWorkspaceStore.getState().workspaces),
       existingSessionIds,
     });
   }
@@ -189,6 +198,22 @@ export interface RemovalPreflight {
   error: LifecycleError | null;
 }
 
+/// Sessions that work in this repository of the project.
+export function sessionsInRepo(sessions: ClaudeSession[], workspace: Workspace, repo: string): ClaudeSession[] {
+  return sessions.filter((session) =>
+    session.workspaceId === workspace.id && isSameFolder(session.repoPath ?? workspace.path, repo)
+  );
+}
+
+/// Take a repository out of the project. Refused while sessions work in it.
+export function removeProjectRepo(workspaceId: string, repo: string): boolean {
+  const { workspaces, removeRepo } = useWorkspaceStore.getState();
+  const workspace = workspaces.find((item) => item.id === workspaceId);
+  if (!workspace || sessionsInRepo(useSessionStore.getState().sessions, workspace, repo).length > 0) return false;
+  removeRepo(workspaceId, repo);
+  return true;
+}
+
 export function ownsFolder(session: ClaudeSession): boolean {
   return session.ownsWorktree === true && !!session.worktreePath;
 }
@@ -239,6 +264,7 @@ async function removeOne(
         },
       });
     }
+    await recordClosedSession(session, session.repoPath ?? workspace.path).catch(warn("saving the history entry"));
     await invoke("mark_deleted_items", {
       sessionIds: [session.id],
       workspaceIds: [],
@@ -284,13 +310,15 @@ export async function removeSessions(
   return failures;
 }
 
-export async function removeWorkspaceEntry(workspace: Workspace): Promise<void> {
+export async function removeWorkspaceEntry(workspace: Workspace, deleteContext: boolean): Promise<void> {
   if (inTauri()) {
+    // First, so the project is still there to try again if its files cannot be deleted.
+    if (deleteContext) await deleteProjectContext(workspace.id);
     await invoke("mark_deleted_items", {
       sessionIds: [],
       workspaceIds: [],
       sessionRefs: [],
-      workspaceRefs: [{ workspaceId: workspace.id, path: workspace.path }],
+      workspaceRefs: projectRepos(workspace).map((path) => ({ workspaceId: workspace.id, path })),
     }).catch(warn("recording the workspace deletion"));
   }
   useWorkspaceStore.getState().removeWorkspace(workspace.id);

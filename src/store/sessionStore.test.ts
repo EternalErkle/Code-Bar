@@ -47,6 +47,19 @@ describe("saved sessions", () => {
     expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(["1", "2"]);
   });
 
+  it("keeps the first task apart from later prompts and errors", async () => {
+    save([oldSession("1"), { ...oldSession("2"), currentTask: "before the update" }]);
+    const { useSessionStore } = await import("./sessionStore");
+    const { updateSession } = useSessionStore.getState();
+    const session = (id: string) => useSessionStore.getState().sessions.find((item) => item.id === id);
+    updateSession("1", { currentTask: "first", status: "running" });
+    updateSession("1", { currentTask: "API error", status: "error" });
+    updateSession("1", { currentTask: "second", status: "running" });
+    expect(session("1")).toMatchObject({ firstTask: "first", currentTask: "second" });
+    updateSession("2", { currentTask: "next", status: "running" });
+    expect(session("2")?.firstTask).toBe("before the update");
+  });
+
   it("applies runner option changes to existing sessions of that runner", async () => {
     save([oldSession("1"), { ...oldSession("2"), runner: { type: "codex", apiKeyOverride: "keep" } }]);
     const { useSessionStore } = await import("./sessionStore");

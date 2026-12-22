@@ -3,6 +3,7 @@ import { useExplorerStore } from "./explorerStore";
 import { useScmStore } from "./scmStore";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { getI18n } from "../i18n";
+import { isSameFolder } from "../services/paths";
 import { mirroredPersistStorage } from "./persistStorage";
 import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
@@ -60,6 +61,8 @@ export interface ClaudeSession {
   status: SessionStatus;
   waitingReason?: WaitingReason; // 仅在 status 为 waiting 时有意义，不持久化
   currentTask: string;
+  /// What the session was opened for. Later prompts and errors only change currentTask.
+  firstTask?: string;
   createdAt: number;
   diffFiles: DiffFile[];
   runner: RunnerConfig;
@@ -92,6 +95,9 @@ interface SessionStore {
   worktreeReadyIds: Set<string>;
   // 工作目录已不存在的 session。不持久化，由 SessionList 定期检查。
   missingFolderIds: string[];
+  // 每次请求“重新启动并恢复”时加一。SessionPanel 以它为 key 的一部分，
+  // 重新挂载后会按已绑定的对话恢复。不持久化。
+  restartCounts: Record<string, number>;
 
   addSession: (session: NewSession) => string;
   removeSession: (id: string) => void;
@@ -99,6 +105,7 @@ interface SessionStore {
   updateSession: (id: string, patch: Partial<ClaudeSession>) => void;
   setExpandedSession: (id: string | null) => void;
   setMissingFolderIds: (ids: string[]) => void;
+  requestRestart: (id: string) => void;
   mergeRecoveredSessions: (sessions: ClaudeSession[]) => void;
   reorderWorkspaceSessions: (workspaceId: string, orderedSessionIds: string[]) => void;
   reorderWorkspaceSessionsByVisibleMove: (workspaceId: string, activeId: string, overId: string) => void;
@@ -152,7 +159,9 @@ function isSameLogicalSession(existing: ClaudeSession, incoming: ClaudeSession):
   const existingBranchName = normalizeSessionIdentityValue(existing.branchName);
   const incomingBranchName = normalizeSessionIdentityValue(incoming.branchName);
   if (existingBranchName && incomingBranchName) {
-    return existing.workspaceId === incoming.workspaceId && existingBranchName === incomingBranchName;
+    // Two repositories of a project can have a branch of the same name.
+    const sameRepo = !existing.repoPath || !incoming.repoPath || isSameFolder(existing.repoPath, incoming.repoPath);
+    return existing.workspaceId === incoming.workspaceId && sameRepo && existingBranchName === incomingBranchName;
   }
 
   return existing.workspaceId === incoming.workspaceId && existing.createdAt === incoming.createdAt;
@@ -217,6 +226,13 @@ export function orderWorkspaceSessions(
   });
 }
 
+/// A submitted prompt sets the task and the running status together; an error does not.
+function firstTaskAfter(session: ClaudeSession, patch: Partial<ClaudeSession>): string | undefined {
+  if (session.firstTask || !patch.currentTask || patch.status !== "running") return session.firstTask;
+  // Sessions saved before this field existed still have an earlier task here.
+  return session.currentTask && session.status !== "error" ? session.currentTask : patch.currentTask;
+}
+
 function resolveRunnerField(current: string | undefined, fallback: string | undefined): string | undefined {
   return current && current.trim() ? current : fallback;
 }
@@ -262,6 +278,7 @@ export const useSessionStore = create<SessionStore>()(
       sessionOrderByWorkspace: {},
       worktreeReadyIds: new Set<string>(),
       missingFolderIds: [],
+      restartCounts: {},
 
       addSession: ({ name, ...session }) => {
         const { workspaceId } = session;
@@ -322,9 +339,14 @@ export const useSessionStore = create<SessionStore>()(
           sessions: state.sessions.map((s) =>
             s.id === id
               // 状态变化时旧的等待原因随之失效
-              ? { ...s, ...(patch.status ? { waitingReason: undefined } : {}), ...patch }
+              ? { ...s, ...(patch.status ? { waitingReason: undefined } : {}), ...patch, firstTask: firstTaskAfter(s, patch) }
               : s
           ),
+        })),
+
+      requestRestart: (id) =>
+        set((state) => ({
+          restartCounts: { ...state.restartCounts, [id]: (state.restartCounts[id] ?? 0) + 1 },
         })),
 
       setMissingFolderIds: (ids) =>

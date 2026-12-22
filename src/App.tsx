@@ -7,7 +7,8 @@ import { motion } from "framer-motion";
 import { WorkspaceStack } from "./components/WorkspaceStack";
 import { SessionList } from "./components/SessionList";
 import { StateNotices } from "./components/StateNotices";
-import { toRecoveryBinding } from "./services/sessionLifecycle";
+import { trackAppliedContext } from "./services/projectContext";
+import { repoInputs, toRecoveryBinding } from "./services/sessionLifecycle";
 import { SplitWidgetPanel } from "./components/SplitWidgetPanel";
 import { TitleBar } from "./components/TitleBar";
 import { StatusBar } from "./components/StatusBar";
@@ -364,12 +365,14 @@ export default function App() {
     return () => { unlisten.then((f) => f()).catch(() => {}); };
   }, [closeSettings, setActiveSession, setExpandedSession, refreshSessionDiff]);
 
+  useEffect(() => trackAppliedContext(), []);
+
   // ── 启动时批量信任所有已有 workspace 目录（写入 claude settings）──
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
     const { workspaces } = useWorkspaceStore.getState();
-    workspaces.forEach((ws) => {
-      invoke("trust_workspace", { path: ws.path }).catch(() => {});
+    repoInputs(workspaces).forEach(({ workspacePath }) => {
+      invoke("trust_workspace", { path: workspacePath }).catch(() => {});
     });
   }, []);
 
@@ -380,16 +383,11 @@ export default function App() {
     let cancelled = false;
 
     (async () => {
-      const workspaces = useWorkspaceStore.getState().workspaces;
-      const workspaceInputs = workspaces.map((workspace) => ({
-        workspaceId: workspace.id,
-        workspacePath: workspace.path,
-      }));
       const knownIds = new Set(useSessionStore.getState().sessions.map((s) => s.id));
 
       // 所有 session 的事实都写进恢复绑定；缺会话 ID 的由后端顺带回填。
       const bootstrap = await invoke<WorkspaceSessionBootstrap>("bootstrap_workspace_sessions", {
-        workspaces: workspaceInputs,
+        workspaces: repoInputs(useWorkspaceStore.getState().workspaces),
         existingSessionIds: [...knownIds],
         sessions: useSessionStore.getState().sessions.map(toRecoveryBinding),
         worktreeLocation: useSettingsStore.getState().settings.worktreeLocation || null,

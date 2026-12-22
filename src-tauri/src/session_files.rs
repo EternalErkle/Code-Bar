@@ -8,7 +8,6 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 use base64::Engine;
@@ -24,8 +23,6 @@ const MAX_READ_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// 单个目录返回的条目上限
 const MAX_DIRECTORY_ENTRIES: usize = 5000;
-/// 读取期间文件被改写时的重试次数
-const READ_ATTEMPTS: usize = 3;
 
 /// `code` 供前端翻译，`message` 只携带路径 / 系统错误等细节。
 #[derive(Debug, Serialize)]
@@ -364,44 +361,41 @@ fn encode_text(content: &str, encoding: TextEncoding, eol: LineEnding) -> Vec<u8
 
 // ── 读写实现 ──────────────────────────────────────────────────────
 
+/// Identifies the content of a file. Size and modification time are not enough: the clock is
+/// so coarse on Windows that two quick writes of equal length can share both.
+fn content_token(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{}:{:016x}", bytes.len(), hasher.finish())
+}
+
 fn version_token(path: &Path) -> FileResult<Option<String>> {
-    match fs::metadata(path) {
-        Ok(metadata) => {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            Ok(Some(format!("{}:{modified}", metadata.len())))
+    match read_bytes(path, MAX_READ_BYTES) {
+        Ok(read) => Ok(read.map(|(_, token)| token)),
+        // Such a file is never opened for editing, so the time it changed is enough
+        Err(e) if e.code == "too-large" => {
+            let metadata = fs::metadata(path).map_err(|e| FileError::io(path, e))?;
+            Ok(Some(format!("{}:{:?}", metadata.len(), metadata.modified().ok())))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(FileError::io(path, e)),
+        Err(e) => Err(e),
     }
 }
 
-/// 读取内容，并返回读取**之前**的版本标记。
-/// 读前读后标记不一致就重试；始终不稳定时，旧标记会让之后的保存判定为冲突，而不是静默覆盖。
+/// The bytes together with their token. Both come from one read, so a file that changes in
+/// between is noticed at the next check instead of being overwritten.
 fn read_bytes(path: &Path, limit: u64) -> FileResult<Option<(Vec<u8>, String)>> {
-    let mut attempt = 1;
-    loop {
-        let Some(before) = version_token(path)? else {
-            return Ok(None);
-        };
-        let mut bytes = Vec::new();
-        match fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes)) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(FileError::io(path, e)),
-        }
-        if bytes.len() as u64 > limit {
-            return Err(FileError::new("too-large", display_path(path)));
-        }
-        if attempt == READ_ATTEMPTS || version_token(path)?.as_deref() == Some(before.as_str()) {
-            return Ok(Some((bytes, before)));
-        }
-        attempt += 1;
+    let mut bytes = Vec::new();
+    match fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(FileError::io(path, e)),
     }
+    if bytes.len() as u64 > limit {
+        return Err(FileError::new("too-large", display_path(path)));
+    }
+    let token = content_token(&bytes);
+    Ok(Some((bytes, token)))
 }
 
 fn read_file(root: &Path, relative_path: &str) -> FileResult<SessionFileReadResult> {
@@ -519,7 +513,7 @@ fn write_file(
     check_version(&target, expected)?;
     fs::rename(&temp.path, &target).map_err(|e| FileError::io(&target, e))?;
     temp.committed = true;
-    version_token(&target)
+    Ok(Some(content_token(bytes)))
 }
 
 fn list_directory(root: &Path, relative_path: &str) -> FileResult<SessionDirectoryListResult> {
@@ -1049,6 +1043,19 @@ pub mod tests {
         write_file(&root.0, "f.txt", b"five", None).unwrap();
         assert_eq!(fs::read(root.0.join("f.txt")).unwrap(), b"five");
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_change_with_equal_size_and_time_is_detected() {
+        let root = TestRoot::new();
+        let path = root.0.join("f.txt");
+        root.write("f.txt", b"one");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let token = read_file(&root.0, "f.txt").unwrap().version_token;
+        root.write("f.txt", b"two");
+        fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        assert_eq!(code(write_file(&root.0, "f.txt", b"mine", token.as_deref())), "changed");
+        assert_eq!(fs::read(&path).unwrap(), b"two");
     }
 
     #[test]

@@ -388,6 +388,14 @@ fn read_ui_state(app: &tauri::AppHandle, key: &str) -> Result<Option<String>, St
     }
 }
 
+/// Parsed content of a state file the UI owns.
+pub fn read_saved_json(app: &tauri::AppHandle, key: &str) -> Result<Option<serde_json::Value>, String> {
+    let _guard = lock_state();
+    read_ui_state(app, key)?
+        .map(|content| serde_json::from_str(&content).map_err(|e| format!("{key}: {e}")))
+        .transpose()
+}
+
 fn write_ui_state(app: &tauri::AppHandle, key: &str, value: &str) -> Result<(), String> {
     let path = ui_state_file(app, key)?;
     if let Some(parent) = path.parent() {
@@ -399,7 +407,7 @@ fn write_ui_state(app: &tauri::AppHandle, key: &str, value: &str) -> Result<(), 
 }
 
 /// Replace a file through a uniquely named sibling, so writers never share a temp file.
-fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "json.{}-{}.tmp",
@@ -414,7 +422,7 @@ fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
 }
 
 /// Move a damaged file aside so nothing overwrites it, and return its new path.
-fn quarantine_file(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn quarantine_file(path: &Path) -> std::io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
@@ -598,7 +606,7 @@ struct ClaudeHistoryIndex {
 
 /// Claude names a project directory after the folder path, with every character that is not
 /// an ASCII letter or digit replaced by `-`.
-fn claude_project_dir_name(folder: &Path) -> String {
+pub(crate) fn claude_project_dir_name(folder: &Path) -> String {
     folder
         .to_string_lossy()
         .chars()
@@ -1403,18 +1411,40 @@ pub async fn bootstrap_workspace_sessions(
     .map_err(|e| e.to_string())
 }
 
-/// Whether a recorded session that the folder scan did not find belongs to this workspace.
-fn binding_belongs_to_workspace(
-    binding: &RecoveryBinding,
-    workspace_id: &str,
-    workspace_path: &str,
-) -> bool {
-    if binding.workspace_id.as_deref() == Some(workspace_id) {
-        return true;
+/// One repository of a workspace. A workspace with several has one entry for each.
+struct RepoEntry {
+    workspace_id: String,
+    /// As the user chose it.
+    path: String,
+    /// Normalized, for comparisons.
+    key: String,
+}
+
+/// The workspace a session was recorded in, if it still exists.
+fn recorded_workspace<'a>(binding: &'a RecoveryBinding, entries: &[RepoEntry]) -> Option<&'a str> {
+    binding
+        .workspace_id
+        .as_deref()
+        .filter(|id| entries.iter().any(|entry| entry.workspace_id == *id))
+}
+
+/// Whether a recorded session belongs to this repository entry. Two repositories can hold
+/// worktrees and branches of the same name, so the recorded repository decides.
+fn binding_belongs_to_repo(binding: &RecoveryBinding, entry: &RepoEntry, entries: &[RepoEntry]) -> bool {
+    let recorded_repo = normalize_path(binding.repo_path.clone());
+    match recorded_workspace(binding, entries) {
+        Some(id) if id != entry.workspace_id => false,
+        Some(id) => {
+            let repos = || entries.iter().filter(|other| other.workspace_id == id);
+            match recorded_repo.filter(|repo| repos().any(|other| other.key == *repo)) {
+                Some(repo) => repo == entry.key,
+                // Unknown repository: the session goes to the workspace's main one.
+                None => repos().next().is_some_and(|main| main.key == entry.key),
+            }
+        }
+        // A workspace added again has a new id; its folder is still the same.
+        None => recorded_repo.or_else(|| normalize_path(binding.workdir.clone())).as_ref() == Some(&entry.key),
     }
-    // A workspace added again has a new id; its folder is still the same.
-    let repo_path = binding.repo_path.as_ref().or(binding.workdir.as_ref());
-    normalize_path(repo_path.cloned()).as_deref() == Some(workspace_path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1431,6 +1461,29 @@ fn recover_sessions_with(
         let _guard = lock_state();
         (read_deleted_ui_state(app)?, read_recovery_bindings(app)?)
     };
+    Ok(recover_from(
+        locale,
+        &deleted_state,
+        recovery_bindings,
+        workspaces,
+        existing_session_ids,
+        worktree_location,
+        codex_history,
+        claude_index,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_from(
+    locale: crate::i18n::AppLocale,
+    deleted_state: &DeletedUiState,
+    recovery_bindings: Vec<RecoveryBinding>,
+    workspaces: Vec<RecoverWorkspaceInput>,
+    existing_session_ids: Vec<String>,
+    worktree_location: Option<&str>,
+    codex_history: &HashMap<String, RecoveryHint>,
+    claude_index: &ClaudeHistoryIndex,
+) -> Vec<RecoveredSession> {
     let recovery_bindings = recovery_bindings
         .into_iter()
         .map(|binding| (binding.session_id.clone(), binding))
@@ -1440,18 +1493,27 @@ fn recover_sessions_with(
     let worktree_owner = worktree_owner_index(&recovery_bindings);
     let mut recovered = Vec::new();
 
-    for workspace in workspaces {
-        let workspace_path = normalize_path(Some(workspace.workspace_path)).unwrap_or_default();
-        if workspace_path.is_empty()
-            || deleted_state.workspace_ids.contains(&workspace.workspace_id)
+    let entries: Vec<RepoEntry> = workspaces
+        .into_iter()
+        .filter_map(|input| {
+            Some(RepoEntry {
+                key: normalize_path(Some(input.workspace_path.clone()))?,
+                workspace_id: input.workspace_id,
+                path: input.workspace_path,
+            })
+        })
+        .collect();
+    for workspace in &entries {
+        let workspace_path = &workspace.key;
+        if deleted_state.workspace_ids.contains(&workspace.workspace_id)
             || deleted_state
                 .workspaces
                 .iter()
-                .any(|entry| entry.matches(&workspace.workspace_id, Some(&workspace_path)))
+                .any(|entry| entry.matches(&workspace.workspace_id, Some(workspace_path)))
         {
             continue;
         }
-        let repo_root = PathBuf::from(&workspace_path);
+        let repo_root = PathBuf::from(workspace_path);
         let fallback_base = default_base_branch(&repo_root);
         let is_deleted = |session_id: &str| {
             deleted_state.session_ids.iter().any(|id| id == session_id)
@@ -1477,6 +1539,10 @@ fn recover_sessions_with(
             if known.contains(&session_id)
                 || is_deleted(&session_id)
                 || !is_linked_worktree_of(&repo_root, &folder)
+                || recovery_bindings
+                    .get(&session_id)
+                    .and_then(|binding| recorded_workspace(binding, &entries))
+                    .is_some_and(|id| id != workspace.workspace_id)
             {
                 continue;
             }
@@ -1491,7 +1557,7 @@ fn recover_sessions_with(
             };
             if known.contains(&binding.session_id)
                 || is_deleted(&binding.session_id)
-                || !binding_belongs_to_workspace(binding, &workspace.workspace_id, &workspace_path)
+                || !binding_belongs_to_repo(binding, workspace, &entries)
                 || !workdir.is_dir()
             {
                 continue;
@@ -1559,7 +1625,15 @@ fn recover_sessions_with(
                 worktree_path: is_worktree.then(|| workdir.clone()),
                 workdir,
                 provider_session_id: Some(hint.provider_session_id),
-                repo_path: binding.and_then(|binding| binding.repo_path.clone()),
+                // Deletion later runs git in this repository. A recorded one that is no longer
+                // part of the project still counts while it exists.
+                repo_path: binding
+                    .and_then(|binding| binding.repo_path.clone())
+                    .filter(|repo| {
+                        let key = normalize_expanded_path(repo);
+                        entries.iter().all(|entry| entry.key != key) && Path::new(repo).is_dir()
+                    })
+                    .or_else(|| Some(workspace.path.clone())),
                 isolation: binding
                     .map(|binding| binding.isolation.clone())
                     .unwrap_or_default(),
@@ -1569,7 +1643,7 @@ fn recover_sessions_with(
     }
 
     recovered.sort_by_key(|session| session.id.parse::<u64>().unwrap_or(u64::MAX));
-    Ok(recovered)
+    recovered
 }
 
 #[cfg(test)]
@@ -1745,9 +1819,97 @@ mod tests {
             workdir: Some("/repo".into()),
             ..RecoveryBinding::default()
         };
-        assert!(binding_belongs_to_workspace(&binding, "old", "/elsewhere"));
-        assert!(binding_belongs_to_workspace(&binding, "new", &key("/repo")));
-        assert!(!binding_belongs_to_workspace(&binding, "new", &key("/other")));
+        let owner = |entries: &[(&str, &str)]| {
+            let entries: Vec<RepoEntry> = entries
+                .iter()
+                .map(|(id, path)| RepoEntry {
+                    workspace_id: id.to_string(),
+                    path: path.to_string(),
+                    key: key(path),
+                })
+                .collect();
+            entries.iter().position(|entry| binding_belongs_to_repo(&binding, entry, &entries))
+        };
+        assert_eq!(owner(&[("old", "/elsewhere")]), Some(0));
+        assert_eq!(owner(&[("new", "/other"), ("new", "/repo")]), Some(1));
+        assert_eq!(owner(&[("new", "/other")]), None);
+        // Another project with the same folder does not take it over.
+        assert_eq!(owner(&[("new", "/repo"), ("old", "/repo")]), Some(1));
+    }
+
+    /// Two repositories of one project, each with a worktree and branch of the same name.
+    #[test]
+    fn recovery_and_deletion_act_on_the_recorded_repository() {
+        use crate::git::worktree::test_support::{remove_session_worktree, run_git};
+
+        let root = std::env::temp_dir().join(format!("code-bar-two-repos-{}", std::process::id()));
+        let location = root.join("worktrees");
+        let mut inputs = Vec::new();
+        let mut bindings = Vec::new();
+        for (index, (parent, base)) in [("a", "main"), ("b", "master")].iter().enumerate() {
+            let repo = root.join(parent).join("app");
+            fs::create_dir_all(&repo).expect("repo");
+            run_git(&repo, &["init", "-q", "-b", base]);
+            run_git(&repo, &["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "first"]);
+            let folder = known_worktree_dirs(&repo, location.to_str())[0].join("login-fix");
+            run_git(&repo, &["worktree", "add", "-q", "-b", "ci/login-fix", &folder.to_string_lossy()]);
+            let path = repo.to_string_lossy().to_string();
+            inputs.push(RecoverWorkspaceInput {
+                workspace_id: "p".into(),
+                workspace_path: path.clone(),
+            });
+            bindings.push(RecoveryBinding {
+                workspace_id: Some("p".into()),
+                repo_path: Some(path),
+                workdir: Some(folder.to_string_lossy().to_string()),
+                isolation: IsolationRecord {
+                    isolation: Some("worktree".into()),
+                    owns_worktree: Some(true),
+                    owns_branch: Some(true),
+                },
+                ..binding(&(index + 1).to_string(), &folder.to_string_lossy())
+            });
+        }
+        // The second session also runs a shared one, which only its record can place.
+        bindings.push(RecoveryBinding {
+            worktree_path: None,
+            workdir: bindings[1].repo_path.clone(),
+            session_id: "3".into(),
+            ..bindings[1].clone()
+        });
+
+        let recovered = recover_from(
+            crate::i18n::AppLocale::EnUs,
+            &DeletedUiState::default(),
+            normalize_bindings(bindings.clone()),
+            inputs.clone(),
+            vec![],
+            location.to_str(),
+            &HashMap::new(),
+            &ClaudeHistoryIndex { project_dirs: vec![] },
+        );
+        let found: Vec<_> = recovered
+            .iter()
+            .map(|session| (session.id.as_str(), session.repo_path.clone()))
+            .collect();
+        let repo = |index: usize| Some(inputs[index].workspace_path.clone());
+        assert_eq!(found, [("1", repo(0)), ("2", repo(1)), ("3", repo(1))]);
+        assert_eq!(recovered[0].base_branch.as_deref(), Some("main"));
+        assert_eq!(recovered[1].base_branch.as_deref(), Some("master"));
+
+        let second = &recovered[1];
+        let (repo_a, repo_b) = (Path::new(&inputs[0].workspace_path), Path::new(&inputs[1].workspace_path));
+        let worktree = second.worktree_path.clone().expect("worktree");
+        // Against the wrong repository the removal is refused and changes nothing.
+        assert!(remove_session_worktree(repo_a, &worktree, "ci/login-fix").is_err());
+        assert!(Path::new(&worktree).is_dir());
+
+        remove_session_worktree(repo_b, &worktree, "ci/login-fix").expect("remove");
+        assert!(!Path::new(&worktree).exists());
+        assert_eq!(run_git(repo_b, &["branch", "--list", "ci/login-fix"]), "");
+        assert!(run_git(repo_a, &["branch", "--list", "ci/login-fix"]).contains("ci/login-fix"));
+        assert!(Path::new(recovered[0].worktree_path.as_deref().expect("worktree")).is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

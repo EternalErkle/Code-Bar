@@ -134,6 +134,9 @@ export function SessionDetail({
   const sessionIds = useSessionStore(useShallow((s) => s.sessions.map((item) => item.id)));
   const visibleSessionId = openSessionId === undefined ? expandedSessionId : openSessionId;
 
+  // A new count remounts the panel, which resumes the conversation
+  const restartCounts = useSessionStore((s) => s.restartCounts);
+
   const [mountedIds, setMountedIds] = useState<string[]>([]);
 
   useEffect(() => {
@@ -151,7 +154,7 @@ export function SessionDetail({
   return (
     <div style={{ position: "relative", width: "100%", height: "100%", minHeight: 0, overflow: "hidden" }}>
       {mountedIds.map((sid) => (
-        <SessionPanel key={sid} sessionId={sid} isOpen={visibleSessionId === sid} />
+        <SessionPanel key={`${sid}:${restartCounts[sid] ?? 0}`} sessionId={sid} isOpen={visibleSessionId === sid} />
       ))}
       {!visibleSessionId && (
         emptyState ? <>{emptyState}</> : <SessionDetailEmptyState message={t("session.emptyRightPanel")} />

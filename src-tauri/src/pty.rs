@@ -818,11 +818,11 @@ pub async fn start_pty_session(
     session_id: String,
     workdir: String,
     command: String,
-    args: Vec<String>,
+    mut args: Vec<String>,
     prompt: Option<String>,
     cols: u16,
     rows: u16,
-    env: Option<Vec<(String, String)>>,
+    mut env: Option<Vec<(String, String)>>,
 ) -> Result<PtyStartResult, String> {
     let registry = registry(&app);
     let emit = event_sink(&app);
@@ -849,6 +849,8 @@ pub async fn start_pty_session(
                     .to_string()
             });
 
+        // Puts its own arguments in front, so it has to run before the command line is planned.
+        crate::projects::apply_to_launch(&app, &session_id, &runner_type, &mut args, &mut env);
         let plan = plan_launch(&resolve_command_path(&command), &args, prompt.as_deref())?;
         let command = build_command(&plan, &workdir, &runner_type, env);
         let generation = registry.launch(

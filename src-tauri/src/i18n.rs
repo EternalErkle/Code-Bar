@@ -49,6 +49,7 @@ pub fn translate(locale: AppLocale, key: &str, vars: &[(&str, &str)]) -> String 
         (AppLocale::ZhCn, "quit.cancel") => "取消",
         (AppLocale::ZhCn, "quit.unresponsive") => "Code Bar 界面没有响应。现在退出会结束所有会话，未保存的文件更改将丢失。",
         (AppLocale::ZhCn, "dialog.pick_folder") => "选择项目文件夹",
+        (AppLocale::ZhCn, "dialog.pick_knowledge") => "选择要复制到项目的文件",
         (AppLocale::EnUs, "notifications.codex_turn_complete") => "Codex finished the current turn",
         (AppLocale::EnUs, "notifications.codex_generic") => "Codex notification: {{type}}",
         (AppLocale::EnUs, "notifications.send_failed") => "Failed to send notification: {{error}}",
@@ -62,6 +63,7 @@ pub fn translate(locale: AppLocale, key: &str, vars: &[(&str, &str)]) -> String 
         (AppLocale::EnUs, "quit.cancel") => "Cancel",
         (AppLocale::EnUs, "quit.unresponsive") => "The Code Bar window is not responding. Quitting now ends all sessions and loses unsaved file changes.",
         (AppLocale::EnUs, "dialog.pick_folder") => "Choose a project folder",
+        (AppLocale::EnUs, "dialog.pick_knowledge") => "Choose files to copy into the project",
         (AppLocale::Ar, "notifications.codex_turn_complete") => "أنهى Codex الدور الحالي",
         (AppLocale::Ar, "notifications.codex_generic") => "إشعار Codex: {{type}}",
         (AppLocale::Ar, "notifications.send_failed") => "فشل إرسال الإشعار: {{error}}",
@@ -75,6 +77,7 @@ pub fn translate(locale: AppLocale, key: &str, vars: &[(&str, &str)]) -> String 
         (AppLocale::Ar, "quit.cancel") => "إلغاء",
         (AppLocale::Ar, "quit.unresponsive") => "نافذة Code Bar لا تستجيب. الإنهاء الآن يوقف كل الجلسات وتضيع تغييرات الملفات غير المحفوظة.",
         (AppLocale::Ar, "dialog.pick_folder") => "اختر مجلد المشروع",
+        (AppLocale::Ar, "dialog.pick_knowledge") => "اختر الملفات لنسخها إلى المشروع",
         _ => key,
     };
 

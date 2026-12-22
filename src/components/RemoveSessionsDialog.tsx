@@ -53,6 +53,8 @@ export function RemoveSessionsDialog({
   const [failures, setFailures] = useState<RemovalFailure[]>([]);
   const [choice, setChoice] = useState<RemovalChoice>("keep");
   const [busy, setBusy] = useState(false);
+  const [deleteContext, setDeleteContext] = useState(false);
+  const [contextError, setContextError] = useState<LifecycleError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -102,8 +104,14 @@ export function RemoveSessionsDialog({
     setBusy(true);
     const failed = await removeSessions(remaining, workspace, effectiveChoice, preflight ?? []);
     if (failed.length === 0) {
-      if (removeWorkspace) await removeWorkspaceEntry(workspace);
-      onClose();
+      try {
+        if (removeWorkspace) await removeWorkspaceEntry(workspace, deleteContext);
+        onClose();
+      } catch (error) {
+        setRemaining([]);
+        setContextError(toLifecycleError(error));
+        setBusy(false);
+      }
       return;
     }
     setFailures(failed);
@@ -236,6 +244,19 @@ export function RemoveSessionsDialog({
           </>
         )}
 
+        {removeWorkspace && (
+          <label style={{ display: "flex", alignItems: "baseline", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+            <input type="checkbox" checked={deleteContext} disabled={busy} onChange={(e) => setDeleteContext(e.target.checked)} />
+            <span>
+              {t("projects.deleteContext")}
+              <span style={{ ...textStyle, display: "block", fontSize: 11, color: "var(--ci-text-dim)" }}>
+                {t("projects.deleteContextHint")}
+              </span>
+            </span>
+          </label>
+        )}
+
+        {contextError && <LifecycleErrorText error={contextError} />}
         {preflightError && <LifecycleErrorText error={preflightError} />}
         {unreadable?.error && (
           <LifecycleErrorText

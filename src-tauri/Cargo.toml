@@ -37,7 +37,8 @@ tauri-plugin-fs = "~2.5.2"
 toml_edit = "0.25.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 regex = "1"
-notify = "6.1.1"
+# 8.2.2 fixes a closed folder handle being reused when a watcher stops, which froze other file work.
+notify = "8.2.2"
 getrandom = "0.3"
 ignore = "0.4.35"
 

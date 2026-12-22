@@ -10,6 +10,7 @@ mod i18n;
 mod job_object;
 mod integration_control;
 mod notification;
+mod projects;
 mod provider_sessions;
 mod pty;
 mod quit;
@@ -241,6 +242,19 @@ pub fn run() {
             ui_state::save_recovery_binding,
             ui_state::take_state_notices,
             usage::refresh_runner_usage,
+            // Project context
+            projects::load_project_context,
+            projects::record_closed_session,
+            projects::save_project_instructions,
+            projects::read_project_memory,
+            projects::save_project_memory,
+            projects::remove_project_memory,
+            projects::pick_project_knowledge,
+            projects::remove_project_knowledge,
+            projects::delete_project_context,
+            projects::find_claude_memory,
+            projects::copy_claude_memory,
+            projects::list_mcp_servers,
         ]);
 
     let app = builder

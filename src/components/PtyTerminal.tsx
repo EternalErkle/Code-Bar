@@ -1,31 +1,45 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { ChevronDown, ChevronUp, RotateCw, Search, X } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { useAppI18n } from "../i18n";
+import { flushUiState } from "../store/persistStorage";
 import { useSettingsStore, isGlassTheme, type ThemeMode } from "../store/settingsStore";
+
+interface PtyStartResult {
+  generation: number;
+  promptDelivered: boolean;
+}
 
 interface Props {
   sessionId: string;
   command: string;     // e.g. "claude"
-  args?: string[];     // e.g. ["--dangerously-skip-permissions"]
+  args?: string[];
   workdir: string;
   active: boolean;     // 是否可见/激活
-  initialPrompt?: string | null;
-  supportsPromptArg?: boolean;
-  onReady?: () => void; // PTY 进程启动成功后回调（用于透传初始 query）
-  onWaiting?: () => void; // CLI 完成任务、等待下一条 query 时回调
-  onRunning?: () => void; // CLI 开始处理 query 时回调
-  onError?: (error: string) => void; // API 错误中断回调
-  onNotification?: (title: string, message: string, notification_type: string) => void; // CLI hook 通知回调
+  /// 每个新值启动一次进程。进程退出后递增它即可重启；同一个值不会重复启动。
+  launchId?: number;
+  /// 首条指令。后端优先放进命令行，做不到时通过 onReady 告知。
+  prompt?: string | null;
   // 额外注入的环境变量，透传给 start_pty_session（如 CODE_BAR_* context 信息）
   env?: [string, string][];
-  // 仅 CLI 主终端在 Windows 下启用 Ctrl+C / Ctrl+V 文本复制粘贴
-  enableWindowsCtrlCv?: boolean;
+  onReady?: (promptDelivered: boolean) => void; // PTY 进程启动成功
+  onLaunchFailed?: () => void;
+  onExit?: () => void;
+  /// 退出后显示在终端下方的操作；缺省为一个「重新启动」按钮
+  exitActions?: ReactNode;
 }
+
+const USER_AGENT = navigator.userAgent.toLowerCase();
+const IS_MAC = USER_AGENT.includes("mac");
+const IS_WINDOWS = USER_AGENT.includes("windows");
 
 // 每个终端保留的回滚行数。隐藏的会话面板不会卸载，缓冲区会一直占着内存。
 const TERMINAL_SCROLLBACK = 1500;
@@ -121,6 +135,22 @@ function writePtyData(sessionId: string, data: string) {
   return invoke("write_pty", { sessionId, data: btoa(binary) });
 }
 
+function stopGeneration(sessionId: string, generation: number) {
+  invoke("stop_pty_session", { sessionId, generation })
+    .catch((error) => console.warn("[pty] stop failed", sessionId, error));
+}
+
+const PTY_ERROR_CODES = [
+  "stopTimeout", "unsafeShellArgument", "shuttingDown", "notRunning", "imageTooLarge", "imageUnsupported",
+  "folderMissing",
+];
+
+/// 后端以错误码返回可预期的失败，其余情况原样显示
+function describePtyError(t: (key: string) => string, error: unknown): string {
+  const code = String(error);
+  return PTY_ERROR_CODES.includes(code) ? t(`pty.error.${code}`) : code;
+}
+
 /// 不可见终端最多缓冲的输出字节数
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
@@ -141,21 +171,41 @@ export function decodePtyChunk(b64: string): Uint8Array {
   return bytes;
 }
 
-function wheelDeltaToLines(event: WheelEvent, rows: number): number {
-  if (event.deltaY === 0) return 0;
+const SEARCH_OPTIONS: ISearchOptions = {
+  decorations: {
+    matchBackground: "#4b5563",
+    matchOverviewRuler: "#9ca3af",
+    activeMatchBackground: "#b45309",
+    activeMatchColorOverviewRuler: "#f59e0b",
+  },
+};
 
-  if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) {
-    return event.deltaY > 0 ? Math.ceil(event.deltaY) : Math.floor(event.deltaY);
-  }
-
-  if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
-    return event.deltaY > 0 ? rows : -rows;
-  }
-
-  const lines = event.deltaY / 32;
-  if (lines > 0) return Math.max(1, Math.round(lines));
-  return Math.min(-1, Math.round(lines));
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result);
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
 }
+
+export const terminalActionButtonStyle: React.CSSProperties = {
+  display: "flex", alignItems: "center", gap: 6,
+  padding: "5px 14px", borderRadius: 8,
+  border: "1px solid rgba(96,165,250,0.35)",
+  background: "rgba(96,165,250,0.1)",
+  color: "#60a5fa", fontSize: 12, fontWeight: 600,
+  cursor: "pointer",
+};
+
+const searchButtonStyle: React.CSSProperties = {
+  display: "flex", alignItems: "center", justifyContent: "center",
+  width: 24, height: 24, padding: 0, borderRadius: 6,
+  border: "none", background: "transparent", color: "#cbd5e1", cursor: "pointer",
+};
 
 export function PtyTerminal({
   sessionId,
@@ -163,29 +213,47 @@ export function PtyTerminal({
   args = [],
   workdir,
   active,
-  initialPrompt,
-  supportsPromptArg = false,
-  onReady,
-  onWaiting,
-  onRunning,
-  onError,
-  onNotification,
+  launchId = 0,
+  prompt,
   env,
-  enableWindowsCtrlCv = false,
+  onReady,
+  onLaunchFailed,
+  onExit,
+  exitActions,
 }: Props) {
   const { t } = useAppI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
-  const startedRef = useRef(false);
-  const startingRef = useRef(false);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  // 每次启动或卸载都会递增，令在途的旧启动失效
   const launchTokenRef = useRef(0);
+  const launchedKeyRef = useRef<string | null>(null);
+  // 当前存活进程的代次；null 表示没有进程
+  const generationRef = useRef<number | null>(null);
+  // 退出事件可能先于 start_pty_session 的返回值到达
+  const lastExitRef = useRef<{ generation: number; exitCode: number | null } | null>(null);
+  const listenersReadyRef = useRef<Promise<unknown>>(Promise.resolve());
   // 不可见时缓冲输出，激活时一次性回放：
   // 隐藏的标签页过去照样解析并重绘每一个字节。
   const pendingWriteRef = useRef<Uint8Array[]>([]);
   const pendingBytesRef = useRef(0);
   const webglRef = useRef<WebglAddon | null>(null);
+  // active ref：供事件回调访问（避免闭包过时）
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
   const [exited, setExited] = useState(false);
+  const [restartCount, setRestartCount] = useState(0);
+  const [hovered, setHovered] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const [searchResult, setSearchResult] = useState<{ index: number; count: number }>({ index: -1, count: 0 });
+
+  // 用 ref 保存最新的 props，避免加入依赖导致重启进程或重复注册监听
+  const latest = useRef({ t, command, args, workdir, prompt, env, onReady, onLaunchFailed, onExit });
+  latest.current = { t, command, args, workdir, prompt, env, onReady, onLaunchFailed, onExit };
 
   // 读取当前主题
   const theme = useSettingsStore((s) => s.settings.theme);
@@ -198,7 +266,6 @@ export function PtyTerminal({
 
     const { termTheme, termBg } = getTerminalLook(theme);
     const { fontSize, lineHeight } = getTerminalMetrics(ptyFontSize);
-    const isWindows = navigator.userAgent.toLowerCase().includes("windows");
 
     const term = new Terminal({
       theme: termTheme,
@@ -212,10 +279,31 @@ export function PtyTerminal({
       scrollback: TERMINAL_SCROLLBACK,
       allowTransparency: false,
       convertEol: true,
+      // 搜索高亮依赖 registerDecoration，它仍属于 proposed API
+      allowProposedApi: true,
     });
 
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const search = new SearchAddon();
+    term.loadAddon(search);
+    search.onDidChangeResults(({ resultIndex, resultCount }) => {
+      setSearchResult({ index: resultIndex, count: resultCount });
+    });
+
+    // 输出内容不可信：只打开 http(s)，并要求按住修饰键点击
+    const openLink = (event: MouseEvent, uri: string) => {
+      if (!(IS_MAC ? event.metaKey : event.ctrlKey) || !/^https?:\/\//i.test(uri)) return;
+      event.preventDefault();
+      openUrl(uri).catch((error) => console.warn("[pty] open link failed", error));
+    };
+    const showLinkHint = (_event: MouseEvent, uri: string) => {
+      container.title = `${uri}\n${latest.current.t("pty.openLinkHint", { modifier: IS_MAC ? "Cmd" : "Ctrl" })}`;
+    };
+    const hideLinkHint = () => { container.title = ""; };
+    term.loadAddon(new WebLinksAddon(openLink, { hover: showLinkHint, leave: hideLinkHint }));
+    term.options.linkHandler = { activate: openLink, hover: showLinkHint, leave: hideLinkHint };
+
     term.open(container);
 
     // WebGL 渲染器不在这里加载：每个实例会占一个 GPU 上下文，
@@ -226,82 +314,100 @@ export function PtyTerminal({
 
     termRef.current = term;
     fitRef.current = fit;
+    searchRef.current = search;
 
     // 更新容器背景色
     container.style.background = termBg;
 
-    const wheelHandler = (event: WheelEvent) => {
-      const termInstance = termRef.current;
-      if (!termInstance || event.ctrlKey) return;
+    term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+      if (event.type !== "keydown" || event.altKey) return true;
+      const key = event.key.toLowerCase();
 
-      const lines = wheelDeltaToLines(event, termInstance.rows || 24);
-      if (lines === 0) return;
+      const isSearch = key === "f"
+        && (IS_MAC ? event.metaKey && !event.shiftKey : event.ctrlKey && event.shiftKey);
+      if (isSearch) {
+        event.preventDefault();
+        event.stopPropagation();
+        setSearchOpen(true);
+        return false;
+      }
 
+      // macOS 的 Cmd+C / Cmd+V 由系统菜单处理。
+      // Ctrl+C / Ctrl+V 只在 Windows 下接管，Ctrl+Shift 组合在 Windows 和 Linux 都可用。
+      if (IS_MAC || !event.ctrlKey || event.metaKey || (!IS_WINDOWS && !event.shiftKey)) return true;
+      if (key === "c") {
+        if (!term.hasSelection()) return !event.shiftKey;
+        event.preventDefault();
+        event.stopPropagation();
+        void navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+        // 清掉选区，下一次 Ctrl+C 才会中断程序
+        term.clearSelection();
+        return false;
+      }
+      // 不调用 preventDefault：浏览器随后触发原生 paste 事件，
+      // 由 xterm 处理 bracketed paste，也不需要剪贴板读取权限。
+      return key !== "v";
+    });
+
+    // 终端无法接收图片：存成文件后粘贴路径，CLI 会把它识别为附件
+    const pasteHandler = (event: ClipboardEvent) => {
+      const data = event.clipboardData;
+      if (!data || data.getData("text/plain")) return;
+      const image = [...data.items].find((item) => item.type.startsWith("image/"))?.getAsFile();
+      if (!image) return;
       event.preventDefault();
       event.stopPropagation();
-      termInstance.scrollLines(lines);
-      termInstance.focus();
+      void blobToBase64(image)
+        .then((base64) => invoke<string>("save_pasted_image", { data: base64 }))
+        .then((path) => termRef.current?.paste(/\s/.test(path) ? `"${path}"` : path))
+        .catch((error) => {
+          const { t } = latest.current;
+          termRef.current?.writeln(
+            `\r\n\x1b[31m${t("pty.imagePasteFailed", { error: describePtyError(t, error) })}\x1b[0m`
+          );
+        });
     };
-
-    container.addEventListener("wheel", wheelHandler, { passive: false });
-
-    if (isWindows && enableWindowsCtrlCv) {
-      term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
-        if (event.type !== "keydown" || !event.ctrlKey || event.altKey || event.metaKey) {
-          return true;
-        }
-
-        const key = event.key.toLowerCase();
-        if (key === "c") {
-          if (!term.hasSelection()) return true;
-          event.preventDefault();
-          event.stopPropagation();
-          void navigator.clipboard.writeText(term.getSelection()).catch(() => {});
-          return false;
-        }
-
-        if (key === "v") {
-          event.preventDefault();
-          event.stopPropagation();
-          void navigator.clipboard.readText()
-            .then((text) => {
-              if (!text) return;
-              return writePtyData(sessionId, text);
-            })
-            .catch(() => {});
-          return false;
-        }
-
-        return true;
-      });
-    }
+    container.addEventListener("paste", pasteHandler, true);
 
     // 键盘输入 → 发给 PTY（base64 编码）
+    // 逐个发送：后端并行处理各次调用，同时发出会打乱按键顺序
+    let writes: Promise<unknown> = Promise.resolve();
     term.onData((data: string) => {
-      writePtyData(sessionId, data).catch(() => {});
+      writes = writes.then(() => writePtyData(sessionId, data)).catch(() => {});
     });
 
     return () => {
-      container.removeEventListener("wheel", wheelHandler);
+      container.removeEventListener("paste", pasteHandler, true);
       // term.dispose() 会连带释放 addon，这里只清掉引用
       webglRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
+      searchRef.current = null;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
-  // runner/workdir 切换会通过 key 触发卸载；这里顺手停掉旧 PTY，避免旧 CLI 抢到下一条输入。
+  // 卸载时停掉进程。只停自己启动的那一代，不影响同 id 的新会话；
+  // 启动尚未返回时由启动回调根据 token 停止。
   useEffect(() => {
     return () => {
-      if (!startedRef.current && !startingRef.current) return;
-      startingRef.current = false;
       launchTokenRef.current += 1;
-      if (startedRef.current) {
-        invoke("stop_pty_session", { sessionId }).catch(() => {});
-      }
+      launchedKeyRef.current = null;
+      const generation = generationRef.current;
+      generationRef.current = null;
+      if (generation !== null) stopGeneration(sessionId, generation);
     };
+  }, [sessionId]);
+
+  /// 重新计算行列数，可见时同步给 PTY。
+  /// 不可见时不同步，防止收起时的极小尺寸使 CLI 异常；激活时会再同步一次。
+  const syncSize = useCallback(() => {
+    const term = termRef.current;
+    if (!term) return;
+    fitRef.current?.fit();
+    if (!activeRef.current || generationRef.current === null) return;
+    invoke("resize_pty", { sessionId, ...getClampedTerminalSize(term) }).catch(() => {});
   }, [sessionId]);
 
   // ── 主题切换时动态更新 xterm 颜色 ────────────────────────
@@ -321,9 +427,7 @@ export function PtyTerminal({
       containerRef.current.style.background = termBg;
     }
 
-    requestAnimationFrame(() => {
-      fitRef.current?.fit();
-    });
+    requestAnimationFrame(syncSize);
 
     // system 模式：监听系统颜色变化
     if (theme === "system") {
@@ -336,24 +440,24 @@ export function PtyTerminal({
         t.options.lineHeight = 1.4;
         const bg = e.matches ? "#0a0a0c" : "#1e1e2e";
         if (containerRef.current) containerRef.current.style.background = bg;
-        requestAnimationFrame(() => {
-          fitRef.current?.fit();
-        });
+        requestAnimationFrame(syncSize);
       };
       mq.addEventListener("change", listener);
       return () => mq.removeEventListener("change", listener);
     }
-  }, [ptyFontSize, theme]);
+  }, [ptyFontSize, theme, syncSize]);
 
-  // 用 ref 保存最新回调，避免闭包过时（不加入依赖数组）
-  const onWaitingRef = useRef(onWaiting);
-  onWaitingRef.current = onWaiting;
-  const onRunningRef = useRef(onRunning);
-  onRunningRef.current = onRunning;
-  const onErrorRef = useRef(onError);
-  onErrorRef.current = onError;
-  const onNotificationRef = useRef(onNotification);
-  onNotificationRef.current = onNotification;
+  const markExited = useCallback((exitCode: number | null) => {
+    generationRef.current = null;
+    const term = termRef.current;
+    const code = exitCode ? ` (${exitCode})` : "";
+    const line = `\r\n\x1b[0m\x1b[90m${latest.current.t("pty.processExited")}${code}\x1b[0m\r\n`;
+    // 隐藏期间的输出还在缓冲区里，退出提示必须排在它们后面
+    if (activeRef.current) term?.write(line);
+    else pendingWriteRef.current.push(new TextEncoder().encode(line));
+    setExited(true);
+    latest.current.onExit?.();
+  }, []);
 
   // ── 监听 PTY 数据事件 ─────────────────────────────────────
   useEffect(() => {
@@ -381,185 +485,86 @@ export function PtyTerminal({
       }
     );
 
-    const u2 = listen<{ session_id: string }>(
+    const u2 = listen<{ session_id: string; generation: number; exit_code: number | null }>(
       "pty-exit",
       ({ payload }) => {
         if (payload.session_id !== sessionId) return;
-        termRef.current?.writeln("\r\n\x1b[90m─────────────────────────────────────\x1b[0m");
-        termRef.current?.writeln(`\x1b[90m${t("pty.processExited")}\x1b[0m`);
-        setExited(true);
-        startedRef.current = false; // 允许重启
-        startingRef.current = false;
-        launchTokenRef.current += 1;
+        lastExitRef.current = { generation: payload.generation, exitCode: payload.exit_code };
+        if (generationRef.current === payload.generation) markExited(payload.exit_code);
       }
     );
 
-    // CLI 完成任务，等待下一条 query（检测到 "? for shortcuts"）
-    const u3 = listen<{ session_id: string }>(
-      "pty-waiting",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onWaitingRef.current?.();
-      }
-    );
-
-    // CLI 开始处理 query（检测到 "esc to interrupt"）
-    const u4 = listen<{ session_id: string }>(
-      "pty-running",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onRunningRef.current?.();
-      }
-    );
-
-    // API 错误中断（如 Claude StopFailure hook）
-    const u5 = listen<{ session_id: string; error: string }>(
-      "pty-error",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onErrorRef.current?.(payload.error);
-      }
-    );
-
-    // CLI hook: Notification（当前主要来自 Claude，需要用户确认/输入）
-    const u6 = listen<{ session_id: string; title: string; message: string; notification_type: string }>(
-      "pty-notification",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onNotificationRef.current?.(payload.title, payload.message, payload.notification_type);
-      }
-    );
+    listenersReadyRef.current = Promise.allSettled([u1, u2]);
 
     return () => {
       u1.then((f) => f()).catch(() => {});
       u2.then((f) => f()).catch(() => {});
-      u3.then((f) => f()).catch(() => {});
-      u4.then((f) => f()).catch(() => {});
-      u5.then((f) => f()).catch(() => {});
-      u6.then((f) => f()).catch(() => {});
     };
-  }, [sessionId]);
+  }, [sessionId, markExited]);
 
-  // ── 启动 PTY 进程（仅第一次，之后常驻直到 exit）────────
-  // 用 ref 保存最新的 args/onReady/env，避免加入依赖导致每次渲染重启
-  const argsRef = useRef(args);
-  argsRef.current = args;
-  const initialPromptRef = useRef(initialPrompt);
-  initialPromptRef.current = initialPrompt;
-  const supportsPromptArgRef = useRef(supportsPromptArg);
-  supportsPromptArgRef.current = supportsPromptArg;
-  const onReadyRef = useRef(onReady);
-  onReadyRef.current = onReady;
-  const envRef = useRef(env);
-  envRef.current = env;
-
-  const buildLaunchArgs = () => {
-    const launchArgs = [...argsRef.current];
-    const prompt = initialPromptRef.current?.trim();
-    if (supportsPromptArgRef.current && prompt) {
-      launchArgs.push(prompt);
-    }
-    return launchArgs;
-  };
-
+  // ── 启动 PTY 进程 ─────────────────────────────────────────
+  // 每个 launchKey 只启动一次，之后常驻直到退出
+  const launchKey = `${launchId}:${restartCount}`;
   useEffect(() => {
-    if (!active || startedRef.current || startingRef.current) return;
-    startingRef.current = true;
-    setExited(false);
-    const launchToken = launchTokenRef.current + 1;
-    launchTokenRef.current = launchToken;
+    if (!active || launchedKeyRef.current === launchKey) return;
 
-    // 延迟 250ms：等 resize_popup_full 动画完成，容器达到目标尺寸
+    // 稍等布局稳定，容器达到目标尺寸后再确定行列数
     const timer = setTimeout(() => {
-      if (launchTokenRef.current !== launchToken) return;
-      const fit = fitRef.current;
+      launchedKeyRef.current = launchKey;
+      launchTokenRef.current += 1;
+      const launchToken = launchTokenRef.current;
+      const { command, args, workdir, prompt, env } = latest.current;
       const term = termRef.current;
-      if (fit) fit.fit();
-      const cols = Math.max(term?.cols ?? 80, 40);
-      const rows = Math.max(term?.rows ?? 24, 12);
-      const launchArgs = buildLaunchArgs();
-      const prompt = initialPromptRef.current?.trim();
-
+      setExited(false);
+      term?.reset();
+      fitRef.current?.fit();
       // 打印启动提示，方便调试确认实际启动的命令
-      const displayCmd = prompt && supportsPromptArgRef.current
-        ? [command, ...argsRef.current, "<prompt>"].join(" ")
-        : [command, ...launchArgs].join(" ");
-      term?.writeln(`\x1b[90m$ ${displayCmd}\x1b[0m`);
+      term?.writeln(`\x1b[90m$ ${[command, ...args, ...(prompt ? ["<prompt>"] : [])].join(" ")}\x1b[0m`);
 
-      invoke("start_pty_session", {
-        sessionId,
-        workdir,
-        command,
-        args: launchArgs,
-        cols,
-        rows,
-        env: envRef.current ?? null,
-      })
+      // 启动时后端会读取已保存的项目设置
+      void Promise.all([listenersReadyRef.current, flushUiState()])
         .then(() => {
-          if (launchTokenRef.current !== launchToken) return;
-          startedRef.current = true;
-          startingRef.current = false;
-          // spawn 返回 = CLI 进程已启动（resolve_command_path 保证是完整路径直接 spawn）
-          onReadyRef.current?.();
+          if (launchTokenRef.current !== launchToken) return null;
+          return invoke<PtyStartResult>("start_pty_session", {
+            sessionId,
+            workdir,
+            command,
+            args,
+            prompt: prompt || null,
+            cols: Math.max(term?.cols ?? 80, 40),
+            rows: Math.max(term?.rows ?? 24, 12),
+            env: env ?? null,
+          });
         })
-        .catch((e) => {
+        .then((result) => {
+          if (!result) return;
+          if (launchTokenRef.current !== launchToken) {
+            // 启动期间组件已卸载或又发起了新的启动
+            stopGeneration(sessionId, result.generation);
+            return;
+          }
+          generationRef.current = result.generation;
+          const exit = lastExitRef.current;
+          if (exit?.generation === result.generation) {
+            markExited(exit.exitCode);
+            return;
+          }
+          syncSize();
+          latest.current.onReady?.(result.promptDelivered);
+        })
+        .catch((error) => {
           if (launchTokenRef.current !== launchToken) return;
-          startingRef.current = false;
-          startedRef.current = false;
-          termRef.current?.writeln(`\x1b[31m${t("session.installFailed", { error: String(e) })}\x1b[0m`);
+          const { t } = latest.current;
+          termRef.current?.writeln(
+            `\x1b[31m${t("pty.launchFailed", { error: describePtyError(t, error) })}\x1b[0m`
+          );
+          setExited(true);
+          latest.current.onLaunchFailed?.();
         });
-    }, 250);
+    }, 100);
 
-    return () => {
-      clearTimeout(timer);
-      if (launchTokenRef.current === launchToken && !startedRef.current) {
-        startingRef.current = false;
-      }
-    };
-  }, [active, sessionId, workdir, command]);
-
-  // ── 重新启动（退出后用户点击重启）───────────────────────
-  const handleRestart = () => {
-    setExited(false);
-    startedRef.current = false;
-    startingRef.current = false;
-    launchTokenRef.current += 1;
-    termRef.current?.clear();
-
-    const fit = fitRef.current;
-    const term = termRef.current;
-    if (fit) fit.fit();
-    const cols = Math.max(term?.cols ?? 80, 40);
-    const rows = Math.max(term?.rows ?? 24, 12);
-    startingRef.current = true;
-    const launchToken = launchTokenRef.current + 1;
-    launchTokenRef.current = launchToken;
-
-    const displayCmd = [command, ...argsRef.current].join(" ");
-    term?.writeln(`\x1b[90m$ ${displayCmd}\x1b[0m`);
-
-    invoke("start_pty_session", {
-      sessionId,
-      workdir,
-      command,
-      args: argsRef.current,
-      cols,
-      rows,
-      env: envRef.current ?? null,
-    })
-      .then(() => {
-        if (launchTokenRef.current !== launchToken) return;
-        startedRef.current = true;
-        startingRef.current = false;
-        onReadyRef.current?.();
-      })
-      .catch((e) => {
-        if (launchTokenRef.current !== launchToken) return;
-        startedRef.current = false;
-        startingRef.current = false;
-        termRef.current?.writeln(`\x1b[31m${t("session.installFailed", { error: String(e) })}\x1b[0m`);
-      });
-  };
+    return () => clearTimeout(timer);
+  }, [active, launchKey, sessionId, markExited, syncSize]);
 
   // ── 可见时 fit + focus（重新展开时恢复焦点，不重启 PTY）──
   useEffect(() => {
@@ -602,22 +607,13 @@ export function PtyTerminal({
     }
 
     const t = setTimeout(() => {
-      fitRef.current?.fit();
-      const activeTerm = termRef.current;
-      activeTerm?.focus();
-      if (!activeTerm) return;
-      invoke("resize_pty", { sessionId, ...getClampedTerminalSize(activeTerm) }).catch(() => {});
+      syncSize();
+      termRef.current?.focus();
     }, 80);
     return () => clearTimeout(t);
-  }, [active, sessionId]);
-
-  // active ref：供 ResizeObserver 回调访问（避免闭包过时）
-  const activeRef = useRef(active);
-  activeRef.current = active;
+  }, [active, syncSize]);
 
   // ── ResizeObserver：自动 fit + 同步 PTY 大小给 Rust ─────
-  // 只有 active=true（面板可见）时才向 Rust 同步尺寸，
-  // 避免面板收起时窗口缩小导致 resize_pty 传入极小值使进程崩溃
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -628,13 +624,7 @@ export function PtyTerminal({
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
-        const fit = fitRef.current;
-        const term = termRef.current;
-        if (!fit || !term) return;
-        fit.fit();
-        // 仅在面板可见时同步给 Rust，防止收起时 cols/rows 为 0 导致进程崩溃
-        if (!activeRef.current) return;
-        invoke("resize_pty", { sessionId, ...getClampedTerminalSize(term) }).catch(() => {});
+        syncSize();
       }, 60);
     });
     ro.observe(el);
@@ -642,7 +632,27 @@ export function PtyTerminal({
       if (timer) clearTimeout(timer);
       ro.disconnect();
     };
-  }, [sessionId]);
+  }, [syncSize]);
+
+  const findMatch = (direction: "next" | "previous", text = searchText, incremental = false) => {
+    if (!text) {
+      searchRef.current?.clearDecorations();
+      setSearchResult({ index: -1, count: 0 });
+      return;
+    }
+    if (direction === "next") searchRef.current?.findNext(text, { ...SEARCH_OPTIONS, incremental });
+    else searchRef.current?.findPrevious(text, SEARCH_OPTIONS);
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    searchRef.current?.clearDecorations();
+    termRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.select();
+  }, [searchOpen]);
 
   const isGlass = isGlassTheme(theme);
   const { termBg } = getTerminalLook(theme);
@@ -650,60 +660,108 @@ export function PtyTerminal({
   return (
     <div
       className="ci-pty-terminal"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       style={{
         position: "relative",
         width: "100%",
         height: "100%",
         overflow: "hidden",
+        display: "flex",
+        flexDirection: "column",
         background: termBg,
       }}
     >
       {/* xterm canvas */}
       <div
         ref={containerRef}
-        style={{ width: "100%", height: "100%", background: termBg }}
+        dir="ltr"
+        style={{ width: "100%", flex: 1, minHeight: 0, background: termBg }}
       />
 
-      {/* 退出后的重启覆盖层 */}
+      {!searchOpen && hovered && (
+        <button
+          type="button"
+          onClick={() => setSearchOpen(true)}
+          title={t("pty.search", { shortcut: IS_MAC ? "Cmd+F" : "Ctrl+Shift+F" })}
+          aria-label={t("pty.searchPlaceholder")}
+          style={{ ...searchButtonStyle, position: "absolute", top: 6, right: 16, background: "rgba(30,41,59,0.85)" }}
+        >
+          <Search size={13} />
+        </button>
+      )}
+
+      {searchOpen && (
+        <div
+          role="search"
+          style={{
+            position: "absolute", top: 6, right: 16, zIndex: 5,
+            display: "flex", alignItems: "center", gap: 2,
+            padding: "3px 4px 3px 8px", borderRadius: 8,
+            background: "#1e293b", border: "1px solid rgba(148,163,184,0.35)",
+          }}
+        >
+          <input
+            ref={searchInputRef}
+            autoFocus
+            value={searchText}
+            placeholder={t("pty.searchPlaceholder")}
+            aria-label={t("pty.searchPlaceholder")}
+            onChange={(event) => {
+              setSearchText(event.target.value);
+              findMatch("next", event.target.value, true);
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                findMatch(event.shiftKey ? "previous" : "next");
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeSearch();
+              }
+            }}
+            style={{ width: 160, border: "none", outline: "none", background: "transparent", color: "#e2e8f0", fontSize: 12 }}
+          />
+          <span aria-live="polite" style={{ minWidth: 44, textAlign: "center", fontSize: 11, color: "#94a3b8" }}>
+            {searchText && (searchResult.count > 0
+              ? t("pty.searchCount", { current: searchResult.index + 1, total: searchResult.count })
+              : t("pty.searchEmpty"))}
+          </span>
+          <button type="button" style={searchButtonStyle} aria-label={t("pty.searchPrevious")} title={t("pty.searchPrevious")} onClick={() => findMatch("previous")}>
+            <ChevronUp size={14} />
+          </button>
+          <button type="button" style={searchButtonStyle} aria-label={t("pty.searchNext")} title={t("pty.searchNext")} onClick={() => findMatch("next")}>
+            <ChevronDown size={14} />
+          </button>
+          <button type="button" style={searchButtonStyle} aria-label={t("common.close")} title={t("common.close")} onClick={closeSearch}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* 退出后终端内容保持可见，操作栏放在终端下方而不是盖住最后几行输出 */}
       {exited && (
         <div style={{
-          position: "absolute", bottom: 0, left: 0, right: 0,
-          padding: "12px 16px",
-          background: `linear-gradient(to top, ${termBg} 70%, transparent)`,
-          display: "flex", alignItems: "center", justifyContent: "center", gap: 12,
+          flexShrink: 0,
+          padding: "8px 16px",
+          borderTop: "1px solid rgba(148,163,184,0.18)",
+          display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "center", gap: 10,
         }}>
           <span style={{
             fontSize: 11,
-            color: isGlass ? "var(--ci-text-dim)" : "rgba(255,255,255,0.35)",
+            color: isGlass ? "var(--ci-text-dim)" : "rgba(255,255,255,0.55)",
             fontFamily: "monospace",
           }}>
             {t("pty.sessionEnded")}
           </span>
-          <button
-            onClick={handleRestart}
-            style={{
-              display: "flex", alignItems: "center", gap: 6,
-              padding: "5px 14px", borderRadius: 8,
-              border: isGlass ? "1px solid var(--ci-accent-bdr)" : "1px solid rgba(96,165,250,0.35)",
-              background: isGlass ? "var(--ci-accent-bg)" : "rgba(96,165,250,0.1)",
-              color: isGlass ? "var(--ci-accent)" : "#60a5fa", fontSize: 12, fontWeight: 600,
-              cursor: "pointer", transition: "background 0.15s, border-color 0.15s",
-            }}
-            onMouseEnter={e => {
-              e.currentTarget.style.background = isGlass ? "rgba(63,145,255,0.16)" : "rgba(96,165,250,0.2)";
-              e.currentTarget.style.borderColor = isGlass ? "rgba(96,175,255,0.26)" : "rgba(96,165,250,0.6)";
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.background = isGlass ? "var(--ci-accent-bg)" : "rgba(96,165,250,0.1)";
-              e.currentTarget.style.borderColor = isGlass ? "rgba(96,175,255,0.20)" : "rgba(96,165,250,0.35)";
-            }}
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="23 4 23 10 17 10" />
-              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-            </svg>
-            {t("common.restart")}
-          </button>
+          {exitActions ?? (
+            <button type="button" style={terminalActionButtonStyle} onClick={() => setRestartCount((count) => count + 1)}>
+              <RotateCw size={12} />
+              {t("common.restart")}
+            </button>
+          )}
         </div>
       )}
     </div>

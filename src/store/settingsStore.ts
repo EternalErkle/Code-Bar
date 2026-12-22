@@ -18,17 +18,19 @@ export interface RunnerConfig {
 export type RunnerProfile = Omit<RunnerConfig, "type">;
 export type RunnerProfiles = Record<RunnerType, RunnerProfile>;
 
-export type ApiKeyProvider = "anthropic" | "openai";
-
 export type ThemeMode = "light" | "dark" | "glass" | "system";
 
 export function isGlassTheme(theme: ThemeMode): theme is "glass" {
   return theme === "glass";
 }
 
-export function normalizeThemeMode(theme: string | undefined): ThemeMode {
-  if (theme === "liquid") return "glass";
-  if (theme === "dark" || theme === "glass" || theme === "system") return theme;
+/// The native glass effect only exists on macOS. Elsewhere the theme would leave
+/// dark text on a fully transparent window.
+export const GLASS_SUPPORTED = typeof navigator !== "undefined" && /Mac OS X|Macintosh/i.test(navigator.userAgent);
+
+export function normalizeThemeMode(theme: string | undefined, glassSupported = GLASS_SUPPORTED): ThemeMode {
+  if (theme === "liquid" || theme === "glass") return glassSupported ? "glass" : "light";
+  if (theme === "dark" || theme === "system") return theme;
   return "light";
 }
 
@@ -47,156 +49,67 @@ export function normalizePtyFontSize(size: unknown): number {
   return Math.min(24, Math.max(8, Math.round(size)));
 }
 
-export interface SplitWidgetTerminalTab {
-  id: string;
-  title: string;
-  ptySessionKey: string;
+export type WidgetPanelTab = "terminal" | "usage";
+export type WidgetPanelVisibility = Record<WidgetPanelTab, boolean>;
+
+export function normalizeWidgetPanelTab(tab: unknown): WidgetPanelTab {
+  return tab === "terminal" ? "terminal" : "usage";
 }
 
-interface SplitWidgetCanvasItemBase {
-  id: string;
-  type: "terminal" | "usage";
-  col: number;
-  row: number;
-  colSpan: number;
-  rowSpan: number;
-  visible: boolean;
-}
-
-export interface SplitWidgetTerminalItem extends SplitWidgetCanvasItemBase {
-  type: "terminal";
-  tabs: SplitWidgetTerminalTab[];
-  activeTabId: string;
-}
-
-export interface SplitWidgetUsageItem extends SplitWidgetCanvasItemBase {
-  type: "usage";
-}
-
-export type SplitWidgetCanvasItem = SplitWidgetTerminalItem | SplitWidgetUsageItem;
-
-export interface SplitWidgetCanvas {
-  cellSize: number;
-  items: SplitWidgetCanvasItem[];
-  filledSnapshot?: SplitWidgetCanvasItem[] | null;
-}
-
-function createDefaultTerminalTab(index = 1): SplitWidgetTerminalTab {
-  return {
-    id: `terminal-tab-${index}`,
-    title: `Terminal ${index}`,
-    ptySessionKey: `terminal-pty-${index}`,
-  };
-}
-
-function createDefaultTerminalWidget(): SplitWidgetTerminalItem {
-  const defaultTab = createDefaultTerminalTab();
-  return {
-    id: "terminal-widget-1",
-    type: "terminal",
-    col: 2,
-    row: 16,
-    colSpan: 18,
-    rowSpan: 13,
-    visible: true,
-    tabs: [defaultTab],
-    activeTabId: defaultTab.id,
-  };
-}
-
-function createDefaultUsageWidget(): SplitWidgetUsageItem {
-  return {
-    id: "usage-widget-1",
-    type: "usage",
-    col: 2,
-    row: 2,
-    colSpan: 18,
-    rowSpan: 10,
-    visible: true,
-  };
-}
-
-function createDefaultSplitWidgetItems(): SplitWidgetCanvasItem[] {
-  return [createDefaultTerminalWidget(), createDefaultUsageWidget()];
-}
-
-function normalizeSplitWidgetTerminalTab(tab: unknown, index: number): SplitWidgetTerminalTab | null {
-  if (!tab || typeof tab !== "object") return null;
-  const candidate = tab as Partial<SplitWidgetTerminalTab>;
-  const fallback = createDefaultTerminalTab(index + 1);
-  const id = typeof candidate.id === "string" && candidate.id.trim() ? candidate.id : fallback.id;
-  return {
-    id,
-    title: typeof candidate.title === "string" && candidate.title.trim() ? candidate.title.trim() : fallback.title,
-    ptySessionKey: typeof candidate.ptySessionKey === "string" && candidate.ptySessionKey.trim()
-      ? candidate.ptySessionKey.trim()
-      : `terminal-pty-${id}`,
-  };
-}
-
-function normalizeSplitWidgetCanvasItem(item: unknown): SplitWidgetCanvasItem | null {
-  if (!item || typeof item !== "object") return null;
-  const candidate = item as Partial<SplitWidgetCanvasItem>;
-  if (candidate.type !== "terminal" && candidate.type !== "usage") return null;
-  if (!candidate.id || typeof candidate.id !== "string") return null;
-  const base = {
-    id: candidate.id,
-    type: candidate.type,
-    col: typeof candidate.col === "number" && Number.isFinite(candidate.col) ? Math.max(1, Math.round(candidate.col)) : 1,
-    row: typeof candidate.row === "number" && Number.isFinite(candidate.row) ? Math.max(1, Math.round(candidate.row)) : 1,
-    colSpan: typeof candidate.colSpan === "number" && Number.isFinite(candidate.colSpan) ? Math.max(12, Math.round(candidate.colSpan)) : 18,
-    rowSpan: typeof candidate.rowSpan === "number" && Number.isFinite(candidate.rowSpan) ? Math.max(10, Math.round(candidate.rowSpan)) : 13,
-    visible: candidate.visible !== false,
-  };
-
-  if (candidate.type === "terminal") {
-    const terminalCandidate = item as Partial<SplitWidgetTerminalItem>;
-    const tabs = Array.isArray(terminalCandidate.tabs)
-      ? terminalCandidate.tabs
-        .map(normalizeSplitWidgetTerminalTab)
-        .filter((tab): tab is SplitWidgetTerminalTab => tab !== null)
-      : [];
-    const normalizedTabs = tabs.length > 0 ? tabs : [createDefaultTerminalTab()];
-    return {
-      ...base,
-      type: "terminal",
-      tabs: normalizedTabs,
-      activeTabId: typeof terminalCandidate.activeTabId === "string" && normalizedTabs.some((tab) => tab.id === terminalCandidate.activeTabId)
-        ? terminalCandidate.activeTabId
-        : normalizedTabs[0].id,
-    };
+/// Older versions stored a free-form canvas of cards. Only its show/hide choices
+/// still have a meaning, so they carry over and the coordinates are dropped.
+export function normalizeWidgetPanelVisibility(visibility: unknown, legacyCanvas?: unknown): WidgetPanelVisibility {
+  if (visibility && typeof visibility === "object") {
+    const candidate = visibility as Partial<WidgetPanelVisibility>;
+    return { terminal: candidate.terminal !== false, usage: candidate.usage !== false };
   }
-
-  return {
-    ...base,
-    type: "usage",
+  const items = (legacyCanvas as { items?: unknown } | null | undefined)?.items;
+  const isVisible = (type: WidgetPanelTab) => {
+    if (!Array.isArray(items)) return true;
+    const matches = items.filter((item) => item?.type === type);
+    return matches.length === 0 || matches.some((item) => item.visible !== false);
   };
+  return { terminal: isVisible("terminal"), usage: isVisible("usage") };
 }
 
-export function normalizeSplitWidgetCanvas(canvas: unknown): SplitWidgetCanvas {
-  const candidate = (canvas && typeof canvas === "object") ? canvas as Partial<SplitWidgetCanvas> : {};
-  const items = Array.isArray(candidate.items)
-    ? candidate.items.map(normalizeSplitWidgetCanvasItem).filter((item): item is SplitWidgetCanvasItem => item !== null)
-    : [];
-  const normalizedItems = items.length > 0 ? [...items] : [];
+/// Splits a user-typed argument string the way a shell would for plain words and quotes.
+/// Backslashes stay literal so Windows paths survive; only \" is an escape.
+export function parseCliArgs(text: string | undefined): string[] {
+  const args: string[] = [];
+  let current = "";
+  let started = false;
+  let quote: string | null = null;
 
-  if (!normalizedItems.some((item) => item.type === "terminal")) {
-    normalizedItems.unshift(createDefaultTerminalWidget());
+  for (let i = 0; i < (text ?? "").length; i += 1) {
+    const ch = text![i];
+    if (ch === "\\" && text![i + 1] === '"' && quote !== "'") {
+      current += '"';
+      started = true;
+      i += 1;
+    } else if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) args.push(current);
+      current = "";
+      started = false;
+    } else {
+      current += ch;
+      started = true;
+    }
   }
+  if (started) args.push(current);
+  return args;
+}
 
-  if (!normalizedItems.some((item) => item.type === "usage")) {
-    normalizedItems.push(createDefaultUsageWidget());
-  }
+export const AUTO_SUSPEND_MINUTES = [0, 15, 30, 60, 120] as const;
+export type AutoSuspendMinutes = (typeof AUTO_SUSPEND_MINUTES)[number];
 
-  return {
-    cellSize: typeof candidate.cellSize === "number" && Number.isFinite(candidate.cellSize)
-      ? Math.max(8, Math.round(candidate.cellSize))
-      : 12,
-    items: normalizedItems,
-    filledSnapshot: Array.isArray(candidate.filledSnapshot)
-      ? candidate.filledSnapshot.map(normalizeSplitWidgetCanvasItem).filter((item): item is SplitWidgetCanvasItem => item !== null)
-      : null,
-  };
+export function normalizeAutoSuspendMinutes(value: unknown): AutoSuspendMinutes {
+  return AUTO_SUSPEND_MINUTES.find((minutes) => minutes === value) ?? 30;
 }
 
 export interface Settings {
@@ -208,7 +121,14 @@ export interface Settings {
   splitPaneSidebarWidth: number;
   splitWidgetPanelWidth: number;
   splitWidgetPanelCollapsed: boolean;
-  splitWidgetCanvas: SplitWidgetCanvas;
+  /// 新 worktree 的父目录；空字符串表示自动选择
+  worktreeLocation: string;
+  /** Closing the window hides it instead of quitting. Ignored on macOS, which always hides. */
+  keepRunningInTray: boolean;
+  /** Minutes before an idle, hidden session is suspended. 0 turns it off. */
+  autoSuspendMinutes: AutoSuspendMinutes;
+  widgetPanelTab: WidgetPanelTab;
+  widgetPanelVisibility: WidgetPanelVisibility;
 }
 
 const DEFAULT_RUNNER_PROFILE: RunnerProfile = {
@@ -265,22 +185,26 @@ const DEFAULT_SETTINGS: Settings = {
   splitPaneSidebarWidth: 420,
   splitWidgetPanelWidth: 260,
   splitWidgetPanelCollapsed: true,
-  splitWidgetCanvas: {
-    cellSize: 12,
-    items: createDefaultSplitWidgetItems(),
-    filledSnapshot: null,
-  },
+  worktreeLocation: "",
+  keepRunningInTray: false,
+  autoSuspendMinutes: 30,
+  widgetPanelTab: "usage",
+  widgetPanelVisibility: { terminal: true, usage: true },
 };
+
+export type SettingsPageId = "system" | "appearance" | "runners" | "components";
 
 interface SettingsStore {
   settings: Settings;
   settingsOpen: boolean;
-  activeTab: "system" | "appearance" | "components";
+  activeTab: SettingsPageId;
 
   openSettings: (tab?: SettingsStore["activeTab"]) => void;
   closeSettings: () => void;
   setTab: (tab: SettingsStore["activeTab"]) => void;
   patchRunner: (patch: Partial<RunnerConfig>) => void;
+  /// Edits one runner's stored options without making it the current runner.
+  patchRunnerProfile: (type: RunnerType, patch: Partial<RunnerProfile>) => void;
   patchSettings: (patch: Partial<Omit<Settings, "runner" | "runnerProfiles">>) => void;
   getRunnerConfigForType: (type: RunnerType) => RunnerConfig;
 }
@@ -321,6 +245,18 @@ export const useSettingsStore = create<SettingsStore>()(
           };
         }),
 
+      patchRunnerProfile: (type, patch) =>
+        set((s) => {
+          const profile = { ...extractRunnerProfile(resolveRunnerConfig(type, s.settings.runnerProfiles, s.settings.runner)), ...patch };
+          return {
+            settings: {
+              ...s.settings,
+              runner: s.settings.runner.type === type ? { type, ...profile } : s.settings.runner,
+              runnerProfiles: { ...s.settings.runnerProfiles, [type]: profile },
+            },
+          };
+        }),
+
       patchSettings: (patch) =>
         set((s) => ({ settings: { ...s.settings, ...patch } })),
 
@@ -339,7 +275,7 @@ export const useSettingsStore = create<SettingsStore>()(
       }),
       merge: (persisted: unknown, current) => {
         const p = persisted as Partial<typeof current>;
-        const persistedSettings = (p.settings ?? {}) as Partial<Settings> & {
+        const { splitWidgetCanvas: legacyCanvas, ...persistedSettings } = (p.settings ?? {}) as Partial<Settings> & {
           locale?: string;
           theme?: string;
           splitPaneSidebarWidth?: unknown;
@@ -364,7 +300,11 @@ export const useSettingsStore = create<SettingsStore>()(
             splitPaneSidebarWidth: normalizeSplitPaneSidebarWidth(persistedSettings.splitPaneSidebarWidth),
             splitWidgetPanelWidth: normalizeSplitWidgetPanelWidth(persistedSettings.splitWidgetPanelWidth),
             splitWidgetPanelCollapsed: persistedSettings.splitWidgetPanelCollapsed === true,
-            splitWidgetCanvas: normalizeSplitWidgetCanvas(persistedSettings.splitWidgetCanvas),
+            worktreeLocation: typeof persistedSettings.worktreeLocation === "string" ? persistedSettings.worktreeLocation : "",
+            keepRunningInTray: persistedSettings.keepRunningInTray === true,
+            autoSuspendMinutes: normalizeAutoSuspendMinutes(persistedSettings.autoSuspendMinutes),
+            widgetPanelTab: normalizeWidgetPanelTab(persistedSettings.widgetPanelTab),
+            widgetPanelVisibility: normalizeWidgetPanelVisibility(persistedSettings.widgetPanelVisibility, legacyCanvas),
             runnerProfiles,
             runner: resolveRunnerConfig(
               persistedSettings.runner?.type ?? DEFAULT_SETTINGS.runner.type,
@@ -378,12 +318,12 @@ export const useSettingsStore = create<SettingsStore>()(
   )
 );
 
+/// Extra CLI arguments the user configured for this runner, ready to append at launch.
+export function getRunnerExtraArgs(runner: RunnerConfig): string[] {
+  return parseCliArgs(runner.cliArgs);
+}
+
 export const RUNNER_LABELS: Record<RunnerType, string> = {
   "claude-code": "Claude Code",
   "codex": "OpenAI Codex",
-};
-
-export const RUNNER_PROVIDER: Record<RunnerType, ApiKeyProvider> = {
-  "claude-code": "anthropic",
-  "codex": "openai",
 };

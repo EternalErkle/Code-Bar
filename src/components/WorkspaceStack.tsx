@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { motion, AnimatePresence } from "framer-motion";
+import { BookOpen } from "lucide-react";
 import { useAppI18n } from "../i18n";
 import {
   useWorkspaceStore,
@@ -12,11 +13,37 @@ import {
 } from "../store/workspaceStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
-import { useWorkbenchStore } from "../store/workbenchStore";
+import { registerRepo } from "../services/sessionLifecycle";
+import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
+import { ProjectPage } from "./projects/ProjectPage";
 
 // ── 常量 ─────────────────────────────────────────────────────
 const SUMMARY_ROW_H = 34;
 const EMPTY_SESSIONS: ClaudeSession[] = [];
+
+function OpenProjectButton({ onOpen }: { onOpen: () => void }) {
+  const { t } = useAppI18n();
+  return (
+    <button
+      type="button"
+      onClick={(e) => { e.stopPropagation(); onOpen(); }}
+      title={t("projects.open")}
+      aria-label={t("projects.open")}
+      style={{
+        display: "flex",
+        background: "transparent",
+        border: "none",
+        color: "var(--ci-text-muted)",
+        cursor: "pointer",
+        padding: "3px 4px",
+        borderRadius: 4,
+        flexShrink: 0,
+      }}
+    >
+      <BookOpen size={12} />
+    </button>
+  );
+}
 
 // ── 新建 Workspace 内联表单 ───────────────────────────────────
 function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
@@ -47,17 +74,7 @@ function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
     const trimmed = path.trim();
     if (!trimmed) { setError(t("common.pathRequired")); return; }
     const workspaceId = addWorkspace(trimmed, name.trim() || undefined, color);
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("clear_deleted_items", {
-        sessionIds: [],
-        workspaceIds: [],
-        sessionRefs: [],
-        workspaceRefs: [{ workspaceId, path: trimmed }],
-      }).catch((e) => {
-        console.warn("[ui-state] clear deleted workspace failed:", e);
-      });
-    }
-    invoke("trust_workspace", { path: trimmed }).catch(() => {});
+    await registerRepo(workspaceId, trimmed);
     onDone();
   };
 
@@ -152,7 +169,9 @@ function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
           <div style={{ display: "flex", gap: 7, flexWrap: "wrap" }}>
             {WORKSPACE_COLORS.map((c) => (
               <button key={c.id} onClick={() => setColor(c.id as WorkspaceColorId)}
-                title={c.label}
+                title={t(`workspace.colors.${c.id}`)}
+                aria-label={t(`workspace.colors.${c.id}`)}
+                aria-pressed={color === c.id}
                 style={{
                   width: 20, height: 20, borderRadius: "50%",
                   background: c.hex, border: "none", cursor: "pointer", padding: 0,
@@ -211,11 +230,12 @@ function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
 
 // ── 单张 Workspace 卡片（展开状态） ──────────────────────────
 function WorkspaceCardExpanded({
-  ws, isActive, onClick, onRemove,
+  ws, isActive, onClick, onOpen, onRemove,
 }: {
   ws: Workspace;
   isActive: boolean;
   onClick: () => void;
+  onOpen: () => void;
   onRemove: () => void;
 }) {
   const { t } = useAppI18n();
@@ -344,6 +364,7 @@ function WorkspaceCardExpanded({
         pointerEvents: showActions ? "auto" : "none",
         transition: "opacity 0.12s",
       }}>
+        <OpenProjectButton onOpen={onOpen} />
         <button
           onClick={(e) => { e.stopPropagation(); onRemove(); }}
           title={t("workspace.removeWorkspace")}
@@ -370,12 +391,14 @@ function WorkspaceStackCollapsed({
   onHoverStart,
   onHoverEnd,
   onClick,
+  onOpen,
 }: {
   workspaces: Workspace[];
   activeId: string | null;
   onHoverStart: () => void;
   onHoverEnd: () => void;
   onClick: () => void;
+  onOpen: (id: string) => void;
 }) {
   const sorted = [...workspaces].sort((a, b) => a.order - b.order);
   const top = sorted[0];
@@ -440,6 +463,8 @@ function WorkspaceStackCollapsed({
           </div>
         </div>
 
+        <OpenProjectButton onOpen={() => onOpen(top.id)} />
+
         {sorted.length > 1 && (
           <span style={{
             fontSize: 8.5,
@@ -470,8 +495,8 @@ export function WorkspaceStack() {
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const bringToFront = useWorkspaceStore((s) => s.bringToFront);
-  const removeWorkspace = useWorkspaceStore((s) => s.removeWorkspace);
-  const removeSessionsByWorkspace = useSessionStore((s) => s.removeSessionsByWorkspace);
+  const [workspaceToRemove, setWorkspaceToRemove] = useState<Workspace | null>(null);
+  const [openProjectId, setOpenProjectId] = useState<string | null>(null);
   const sorted = useWorkspacesSorted();
 
   const [expanded, setExpanded] = useState(false);
@@ -556,50 +581,6 @@ export function WorkspaceStack() {
     );
   }
 
-  const handleRemove = async (id: string) => {
-    const sessionsToRemove = useSessionStore
-      .getState()
-      .sessions
-      .filter((session) => session.workspaceId === id);
-    const workspace = workspaces.find((item) => item.id === id);
-
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("mark_deleted_items", {
-        sessionIds: [],
-        workspaceIds: [],
-        sessionRefs: sessionsToRemove.map((session) => ({
-          sessionId: session.id,
-          workspaceId: session.workspaceId,
-        })),
-        workspaceRefs: workspace ? [{ workspaceId: id, path: workspace.path }] : [{ workspaceId: id }],
-      }).catch((e) => {
-        console.warn("[ui-state] mark deleted workspace failed:", e);
-      });
-    }
-
-    removeSessionsByWorkspace(id);
-    removeWorkspace(id);
-
-    if (workspaces.length === 1) {
-      useWorkbenchStore.getState().resetWorkbenchMode();
-    }
-
-    if (!("__TAURI_INTERNALS__" in window) || !workspace?.path) {
-      return;
-    }
-
-    sessionsToRemove.forEach((session: ClaudeSession) => {
-      if (!session.worktreePath || !session.branchName) return;
-
-      invoke("teardown_session_worktree", {
-        workdir: workspace.path,
-        worktreePath: session.worktreePath,
-        branch: session.branchName,
-      }).catch((e) => {
-        console.warn("[worktree] workspace teardown failed:", e);
-      });
-    });
-  };
   return (
     <div ref={rootRef} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {/* ── 标题栏 ── */}
@@ -611,7 +592,7 @@ export function WorkspaceStack() {
           fontSize: 11, color: "var(--ci-text-dim)", fontWeight: 700,
           letterSpacing: "0.08em", textTransform: "uppercase",
         }}>
-          Workspace
+          {t("workspace.title")}
         </span>
         <div style={{ display: "flex", gap: 6 }}>
           {workspaces.length > 1 && (
@@ -670,6 +651,19 @@ export function WorkspaceStack() {
         </div>
       </div>
 
+      {workspaceToRemove && (
+        <RemoveSessionsDialog
+          workspace={workspaceToRemove}
+          sessions={useSessionStore.getState().sessions.filter((session) => session.workspaceId === workspaceToRemove.id)}
+          removeWorkspace
+          onClose={() => setWorkspaceToRemove(null)}
+        />
+      )}
+
+      {openProjectId && (
+        <ProjectPage key={openProjectId} projectId={openProjectId} onClose={() => setOpenProjectId(null)} />
+      )}
+
       {/* ── 新建表单 ── */}
       <AnimatePresence>
         {showForm && (
@@ -715,7 +709,8 @@ export function WorkspaceStack() {
                   }
                   setExpanded(false);
                 }}
-                onRemove={() => handleRemove(ws.id)}
+                onOpen={() => setOpenProjectId(ws.id)}
+                onRemove={() => setWorkspaceToRemove(ws)}
               />
             ))}
           </motion.div>
@@ -745,6 +740,7 @@ export function WorkspaceStack() {
               onClick={() => {
                 if (sorted.length > 1) setExpanded(true);
               }}
+              onOpen={setOpenProjectId}
             />
           </motion.div>
         )}

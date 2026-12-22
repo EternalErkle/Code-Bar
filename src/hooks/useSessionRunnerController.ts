@@ -1,19 +1,49 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useAppI18n } from "../i18n";
-import { useSessionStore } from "../store/sessionStore";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { resolvePermissionMode, useSessionStore, type PermissionMode } from "../store/sessionStore";
 import { useSettingsStore, type RunnerType } from "../store/settingsStore";
 import {
   buildRunnerContextEnv,
+  buildRunnerLaunchArgs,
   checkRunnerAvailability,
   getRunnerBadge,
   getRunnerCliCommand,
   getRunnerInstallCommand,
   hasNativeResumeBinding,
+  launchBypassesPermissions,
   switchRunnerForSession,
 } from "../services/runnerCommands";
 
+/// 一次已确定参数的启动。参数在发起时从当前会话状态计算，之后不再变化。
+export interface RunnerLaunch {
+  id: number;
+  command: string;
+  args: string[];
+  workdir: string;
+  env: [string, string][];
+  prompt: string | null;
+  bypassesPermissions: boolean;
+}
+
+/// 等待执行的启动请求。worktree 未就绪时会停留在这里。
+interface LaunchRequest {
+  prompt: string | null;
+  resume: boolean;
+}
+
+function findSession(sessionId: string) {
+  return useSessionStore.getState().sessions.find((item) => item.id === sessionId);
+}
+
+/// 有原生会话绑定，或上次仍在进行中的会话，打开时直接进入终端
+function initialRequest(sessionId: string): LaunchRequest | null {
+  const session = findSession(sessionId);
+  if (!session) return null;
+  const inProgress = session.status === "running" || session.status === "waiting" || session.status === "suspended";
+  return inProgress || hasNativeResumeBinding(session) ? { prompt: null, resume: true } : null;
+}
+
+/// 每个 sessionId 对应一个独立的组件实例（SessionPanel 以 id 为 key）
 export function useSessionRunnerController({
   sessionId,
   isOpen,
@@ -21,131 +51,169 @@ export function useSessionRunnerController({
   sessionId: string;
   isOpen: boolean;
 }) {
-  const { t } = useAppI18n();
-  const isWindows = navigator.userAgent.toLowerCase().includes("windows");
   const session = useSessionStore((s) => s.sessions.find((x) => x.id === sessionId));
   const worktreeReady = useSessionStore((s) => s.worktreeReadyIds.has(sessionId));
   const updateSession = useSessionStore((s) => s.updateSession);
   const fallbackRunner = useSettingsStore((s) => s.settings.runner);
 
-  const [pendingQuery, setPendingQuery] = useState("");
-  const [querySent, setQuerySent] = useState(() => {
-    const s = useSessionStore.getState().sessions.find((x) => x.id === sessionId);
-    return !!s && ((s.status === "running" || s.status === "waiting" || s.status === "suspended") || hasNativeResumeBinding(s));
-  });
-  const queryInputRef = useRef<HTMLTextAreaElement>(null);
-  const pendingQueryForInputRef = useRef("");
+  const [draft, setDraft] = useState("");
+  const [request, setRequest] = useState<LaunchRequest | null>(() => initialRequest(sessionId));
+  const [launch, setLaunch] = useState<RunnerLaunch | null>(null);
+  // 会话已有终端，但用户选择了「新任务」
+  const [composing, setComposing] = useState(false);
+  // 未能随命令行送达的首条指令，等 CLI 就绪后经 PTY 发送
+  const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
+  const queuedPromptRef = useRef<string | null>(null);
+  const sendingRef = useRef(false);
+  // 启动失败时保留指令，重新启动会再次带上它
+  const failedPromptRef = useRef<string | null>(null);
+  const launchCountRef = useRef(0);
 
   const [installing, setInstalling] = useState(false);
   const installCountRef = useRef(0);
   const [installId, setInstallId] = useState("");
-  const [launchPrompt, setLaunchPrompt] = useState<string | null>(null);
-  const [ptyEverActive, setPtyEverActive] = useState(false);
-  const [launchResumeSessionId, setLaunchResumeSessionId] = useState("");
   const [cliAvailable, setCliAvailable] = useState<boolean | null>(null);
 
-  const ptyReadyRef = useRef(false);
-  const lastQuerySentAtRef = useRef(0);
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
-  const pendingQueryRef = useRef<string | null>(null);
-  const pendingQueryTimerRef = useRef<number | null>(null);
-
   const runner = session ? session.runner : fallbackRunner;
-  const supportsPromptLaunch = runner.type === "claude-code" || runner.type === "codex";
-  const boundResumeSessionId = supportsPromptLaunch ? (session?.providerSessionId?.trim() ?? "") : "";
-  const resumeSessionId = supportsPromptLaunch
-    ? (ptyEverActive ? launchResumeSessionId : boundResumeSessionId)
-    : "";
-  const isResumeLaunch = resumeSessionId.length > 0;
-  const runnerBadge = getRunnerBadge(runner.type);
+  const permissionMode = resolvePermissionMode(session?.permissionMode);
+  const canResume = hasNativeResumeBinding(session);
+  const cliCommand = getRunnerCliCommand(runner);
   const installCmd = getRunnerInstallCommand(runner.type);
 
-  const clearPendingQueryTimer = useCallback(() => {
-    if (pendingQueryTimerRef.current !== null) {
-      window.clearTimeout(pendingQueryTimerRef.current);
-      pendingQueryTimerRef.current = null;
-    }
+  const requestReady = !!request && (worktreeReady || (request.resume && canResume));
+  const waitingForLaunch = !!request && !requestReady;
+  const showComposer = composing || waitingForLaunch || (!launch && !request);
+
+  const queuePrompt = useCallback((prompt: string | null) => {
+    queuedPromptRef.current = prompt;
+    setQueuedPrompt(prompt);
   }, []);
 
-  const flushPendingQuery = useCallback((delay = 0) => {
-    if (!ptyReadyRef.current) return false;
-    const queued = pendingQueryRef.current?.trim();
-    if (!queued) return false;
+  // ── 发起启动 ──────────────────────────────────────────────
+  useEffect(() => {
+    if (!request || !requestReady) return;
+    const current = findSession(sessionId);
+    if (!current) return;
 
-    clearPendingQueryTimer();
+    const resumeSessionId = request.resume && hasNativeResumeBinding(current)
+      ? current.providerSessionId!.trim()
+      : "";
+    if (!resumeSessionId && current.providerSessionId) {
+      // 新对话会带来新的 provider 会话 ID，旧绑定不清除就会挡住它
+      updateSession(sessionId, { providerSessionId: undefined });
+    }
 
-    const send = () => {
-      const query = pendingQueryRef.current?.trim();
-      if (!query || !ptyReadyRef.current) return;
-      invoke("send_pty_query", {
-        sessionId: sessionIdRef.current,
-        query,
+    if (current.status === "suspended") updateSession(sessionId, { status: "idle" });
+
+    const args = buildRunnerLaunchArgs(
+      current.runner,
+      resolvePermissionMode(current.permissionMode),
+      resumeSessionId,
+    );
+    launchCountRef.current += 1;
+    queuePrompt(null);
+    failedPromptRef.current = null;
+    setLaunch({
+      id: launchCountRef.current,
+      command: getRunnerCliCommand(current.runner),
+      args,
+      workdir: current.workdir,
+      env: buildRunnerContextEnv(current, current.runner),
+      prompt: request.prompt,
+      bypassesPermissions: launchBypassesPermissions(args),
+    });
+    setRequest(null);
+  }, [request, requestReady, sessionId, updateSession, queuePrompt]);
+
+  // 绑定可能在组件挂载之后才由启动恢复流程补上
+  useEffect(() => {
+    if (!isOpen || request || !canResume) return;
+    // 已挂起的会话保留着旧终端，但进程已停止，打开时要恢复
+    if (launch && findSession(sessionId)?.status !== "suspended") return;
+    setRequest({ prompt: null, resume: true });
+  // 只在打开面板时检查：用户正在填写新任务时不能被打断
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  // ── PTY 回调 ──────────────────────────────────────────────
+  const sendQueuedPrompt = useCallback(() => {
+    const prompt = queuedPromptRef.current;
+    if (!prompt || sendingRef.current) return;
+    sendingRef.current = true;
+    invoke("send_pty_query", { sessionId, query: prompt })
+      .then(() => {
+        if (queuedPromptRef.current === prompt) queuePrompt(null);
       })
-        .then(() => {
-          if (pendingQueryRef.current?.trim() === query) {
-            pendingQueryRef.current = null;
-          }
-          setLaunchPrompt(null);
-        })
-        .catch(() => {
-          pendingQueryTimerRef.current = window.setTimeout(() => {
-            pendingQueryTimerRef.current = null;
-            flushPendingQuery(isWindows ? 1200 : 300);
-          }, isWindows ? 1200 : 300);
-        });
-    };
+      .catch((error) => console.warn("[runner] send prompt failed", error))
+      .finally(() => { sendingRef.current = false; });
+  }, [sessionId, queuePrompt]);
 
-    if (delay > 0) {
-      pendingQueryTimerRef.current = window.setTimeout(() => {
-        pendingQueryTimerRef.current = null;
-        send();
-      }, delay);
-      return true;
-    }
+  const handlePtyReady = useCallback((promptDelivered: boolean) => {
+    if (promptDelivered || !launch?.prompt) return;
+    queuePrompt(launch.prompt);
+    // 指令还没开始执行，CLI 首次就绪时不应提示任务已完成
+    updateSession(sessionId, { status: "idle" });
+  }, [launch, queuePrompt, sessionId, updateSession]);
 
-    send();
-    return true;
-  }, [clearPendingQueryTimer, isWindows]);
+  // 没送达的指令，或对话还没建立 CLI 就退出的指令，留给「重新启动」和「新任务」
+  const handlePtyExit = useCallback(() => {
+    const started = !!findSession(sessionId)?.providerSessionId;
+    failedPromptRef.current = queuedPromptRef.current ?? (started ? null : launch?.prompt ?? null);
+    queuePrompt(null);
+  }, [launch, queuePrompt, sessionId]);
 
-  const handlePtyReady = useCallback(() => {
-    ptyReadyRef.current = true;
-    setLaunchPrompt(null);
-    if (isWindows) {
-      clearPendingQueryTimer();
-      pendingQueryTimerRef.current = window.setTimeout(() => {
-        pendingQueryTimerRef.current = null;
-        flushPendingQuery(0);
-      }, 4000);
-      return;
-    }
-    flushPendingQuery(200);
-  }, [clearPendingQueryTimer, flushPendingQuery, isWindows]);
+  const handleLaunchFailed = useCallback(() => {
+    failedPromptRef.current = launch?.prompt ?? null;
+    updateSession(sessionId, { status: "error" });
+  }, [launch, sessionId, updateSession]);
 
-  const handlePtyWaiting = useCallback(() => {
-    const sid = sessionIdRef.current;
-    const s = useSessionStore.getState().sessions.find((x) => x.id === sid);
-    flushPendingQuery(isWindows ? 120 : 0);
-    if (s?.status === "waiting") return;
-    updateSession(sid, { status: "waiting" });
-    const taskName = s?.currentTask?.slice(0, 40) || t("session.genericTask");
-    invoke("send_notification", {
-      title: t("notifications.codeBarTitle"),
-      body: t("session.waitingNextStepNotification", { task: taskName }),
-      sessionId: sid,
-    }).catch(() => {});
-  }, [flushPendingQuery, isWindows, updateSession]);
+  // CLI 回到输入框时发送排队的指令；权限提示期间不能往终端里输入
+  const readyForPrompt = session?.status === "waiting" && session.waitingReason !== "permission";
+  useEffect(() => {
+    if (readyForPrompt && queuedPrompt) sendQueuedPrompt();
+  }, [readyForPrompt, queuedPrompt, sendQueuedPrompt]);
 
-  const handlePtyRunning = useCallback(() => {
-    updateSession(sessionIdRef.current, { status: "running" });
-  }, [updateSession]);
+  // ── 用户操作 ──────────────────────────────────────────────
+  const handleSubmitDraft = useCallback(() => {
+    const prompt = draft.trim();
+    if (!prompt || !session || waitingForLaunch) return;
+    updateSession(sessionId, {
+      // 用户自定义的名称要保留，只有默认名才被首条消息覆盖
+      ...(session.nameIsCustom ? {} : { name: prompt.length > 24 ? `${prompt.slice(0, 24)}…` : prompt }),
+      currentTask: prompt,
+      status: "running",
+    });
+    setDraft("");
+    setComposing(false);
+    setRequest({ prompt, resume: false });
+  }, [draft, session, sessionId, updateSession, waitingForLaunch]);
 
-  const handlePtyError = useCallback((error: string) => {
-    updateSession(sessionIdRef.current, { status: "error", currentTask: error });
-  }, [updateSession]);
+  const handleResume = useCallback(() => setRequest({ prompt: null, resume: true }), []);
+  const handleRestart = useCallback(() => {
+    setRequest({ prompt: failedPromptRef.current, resume: false });
+  }, []);
+  const handleNewTask = useCallback(() => {
+    if (failedPromptRef.current) setDraft(failedPromptRef.current);
+    setComposing(true);
+  }, []);
+  const handleCancelNewTask = useCallback(() => setComposing(false), []);
 
-  const cliCommand = getRunnerCliCommand(runner);
+  const setPermissionMode = useCallback((mode: PermissionMode) => {
+    updateSession(sessionId, { permissionMode: mode });
+  }, [sessionId, updateSession]);
 
+  const handleSwitchRunner = useCallback((type: RunnerType) => {
+    if (type === runner.type) return;
+    // 卸载终端会停掉它的进程；绑定属于旧运行器，不能带过去
+    setLaunch(null);
+    setComposing(false);
+    if (failedPromptRef.current) setDraft(failedPromptRef.current);
+    queuePrompt(null);
+    updateSession(sessionId, { providerSessionId: undefined });
+    switchRunnerForSession(sessionId, type);
+  }, [queuePrompt, runner.type, sessionId, updateSession]);
+
+  // ── CLI 检测与安装 ────────────────────────────────────────
   const recheckCli = useCallback(() => {
     setCliAvailable(null);
     checkRunnerAvailability(cliCommand)
@@ -156,176 +224,56 @@ export function useSessionRunnerController({
       .catch(() => setCliAvailable(false));
   }, [cliCommand]);
 
-  // 每次渲染都重建会读三个 store，而这个值只在 PTY 启动时被读取一次。
-  const contextEnv = useMemo<[string, string][]>(
-    () => (session ? buildRunnerContextEnv(session, runner) : []),
-    [session, runner],
-  );
-
-  const handleSubmitQuery = useCallback((q: string) => {
-    const trimmed = q.trim();
-    if (!trimmed || !session) return;
-    const title = trimmed.length > 24 ? trimmed.slice(0, 24) + "…" : trimmed;
-    lastQuerySentAtRef.current = Date.now();
-    // 用户自定义的名称要保留，只有默认名才被首条消息覆盖
-    updateSession(session.id, {
-      ...(session.nameIsCustom ? {} : { name: title }),
-      currentTask: trimmed,
-      status: "running",
-    });
-    setQuerySent(true);
-
-    if (ptyReadyRef.current) {
-      pendingQueryRef.current = trimmed;
-      flushPendingQuery(isWindows ? 120 : 100);
-    } else if (supportsPromptLaunch && !ptyEverActive) {
-      setLaunchPrompt(trimmed);
-    } else {
-      pendingQueryRef.current = trimmed;
-    }
-  }, [session, updateSession, flushPendingQuery, isWindows, ptyEverActive, supportsPromptLaunch]);
-
-  const handleInstall = useCallback(() => {
-    if (!installCmd) return;
-    installCountRef.current += 1;
-    const id = `install-${sessionId}-${installCountRef.current}`;
-    setInstallId(id);
-    setInstalling(true);
-  }, [installCmd, sessionId]);
-
-  const handleSwitchRunner = useCallback((type: RunnerType) => {
-    setLaunchPrompt(null);
-    clearPendingQueryTimer();
-    ptyReadyRef.current = false;
-    pendingQueryRef.current = null;
-    invoke("stop_pty_session", { sessionId }).catch(() => {});
-    switchRunnerForSession(sessionId, type);
-  }, [clearPendingQueryTimer, sessionId]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const s = useSessionStore.getState().sessions.find((x) => x.id === sessionId);
-    if (hasNativeResumeBinding(s)) {
-      setQuerySent(true);
-    }
-  }, [isOpen, sessionId]);
-
-  useEffect(() => {
-    const s = useSessionStore.getState().sessions.find((x) => x.id === sessionId);
-    setQuerySent(!!s && ((s.status === "running" || s.status === "waiting" || s.status === "suspended") || hasNativeResumeBinding(s)));
-    setPendingQuery("");
-    setLaunchPrompt(null);
-    setLaunchResumeSessionId(
-      s && (s.runner.type === "claude-code" || s.runner.type === "codex")
-        ? (s.providerSessionId?.trim() ?? "")
-        : ""
-    );
-    clearPendingQueryTimer();
-    ptyReadyRef.current = false;
-    pendingQueryRef.current = null;
-  }, [clearPendingQueryTimer, sessionId]);
-
-  useEffect(() => {
-    if (isOpen && !querySent) {
-      const t = setTimeout(() => queryInputRef.current?.focus(), 350);
-      return () => clearTimeout(t);
-    }
-  }, [isOpen, querySent]);
-
-  useEffect(() => {
-    if (querySent && (worktreeReady || isResumeLaunch) && !ptyEverActive) {
-      setPtyEverActive(true);
-    }
-  }, [querySent, worktreeReady, isResumeLaunch, ptyEverActive]);
-
-  useEffect(() => {
-    if (!supportsPromptLaunch) {
-      setLaunchResumeSessionId("");
-      return;
-    }
-    if (ptyEverActive) return;
-    setLaunchResumeSessionId(boundResumeSessionId);
-  }, [boundResumeSessionId, ptyEverActive, supportsPromptLaunch]);
-
   useEffect(() => {
     recheckCli();
     setInstalling(false);
   }, [recheckCli]);
 
-  useEffect(() => {
-    const u = listen<{ session_id: string }>("pty-exit", ({ payload }) => {
-      if (payload.session_id !== sessionIdRef.current) return;
-      setTimeout(() => {
-        updateSession(sessionIdRef.current, { status: "done" });
-        setQuerySent(false);
-      }, 1200);
-    });
-    return () => { void u.then((f) => f()).catch(() => {}); };
-  }, [updateSession]);
+  const handleInstall = useCallback(() => {
+    if (!installCmd) return;
+    installCountRef.current += 1;
+    setInstallId(`install-${sessionId}-${installCountRef.current}`);
+    setInstalling(true);
+  }, [installCmd, sessionId]);
 
-  useEffect(() => {
-    pendingQueryForInputRef.current = pendingQuery;
-  }, [pendingQuery]);
-
-  const handleSubmitQueryRef = useRef(handleSubmitQuery);
-  useEffect(() => { handleSubmitQueryRef.current = handleSubmitQuery; }, [handleSubmitQuery]);
-
-  useEffect(() => {
-    const el = queryInputRef.current;
-    if (!el) return;
-
-    let imeComposing = false;
-    const onCompositionStart = () => { imeComposing = true; };
-    const onCompositionEnd = () => { imeComposing = false; };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        const composing = imeComposing || e.isComposing || e.keyCode === 229;
-        if (composing) return;
-        e.preventDefault();
-        const q = pendingQueryForInputRef.current.trim();
-        if (q) handleSubmitQueryRef.current(q);
-      }
-    };
-
-    el.addEventListener("compositionstart", onCompositionStart);
-    el.addEventListener("compositionend", onCompositionEnd);
-    el.addEventListener("keydown", onKeyDown);
-    return () => {
-      el.removeEventListener("compositionstart", onCompositionStart);
-      el.removeEventListener("compositionend", onCompositionEnd);
-      el.removeEventListener("keydown", onKeyDown);
-    };
-  }, [querySent, installing]);
+  const handleCancelInstall = useCallback(() => {
+    setInstalling(false);
+    recheckCli();
+  }, [recheckCli]);
 
   return {
     session,
     runner,
-    runnerBadge,
-    queryInputRef,
-    pendingQuery,
-    setPendingQuery,
-    querySent,
-    setQuerySent,
+    runnerBadge: getRunnerBadge(runner.type),
+    permissionMode,
+    setPermissionMode,
+    draft,
+    setDraft,
+    launch,
+    showComposer,
+    waitingForLaunch,
+    canResume,
+    canCancelNewTask: composing && !!launch,
+    queuedPrompt,
+    sendQueuedPrompt,
     installing,
-    setInstalling,
     installId,
-    launchPrompt,
-    ptyEverActive,
+    installCmd,
     cliAvailable,
+    cliCommand,
     recheckCli,
     handlePtyReady,
-    handlePtyWaiting,
-    handlePtyRunning,
-    handlePtyError,
-    handleSubmitQuery,
-    handleInstall,
+    handlePtyExit,
+    handleLaunchFailed,
+    handleSubmitDraft,
+    handleResume,
+    handleRestart,
+    handleNewTask,
+    handleCancelNewTask,
     handleSwitchRunner,
-    supportsPromptLaunch,
-    boundResumeSessionId,
-    resumeSessionId,
-    isResumeLaunch,
-    cliCommand,
-    installCmd,
-    contextEnv,
+    handleInstall,
+    handleCancelInstall,
   };
 }
+
+export type SessionRunnerController = ReturnType<typeof useSessionRunnerController>;

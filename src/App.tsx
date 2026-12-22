@@ -1,35 +1,47 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { consumeSuppressedEditorReveal, filterVisibleExplorerDirectories, reloadExplorerDirectories, reloadVisibleDirectories, revealExplorerPath } from "./services/editorCommands";
 import { setLiquidGlassEffect, GlassMaterialVariant } from "tauri-plugin-liquid-glass-api";
 import { motion } from "framer-motion";
 import { WorkspaceStack } from "./components/WorkspaceStack";
 import { SessionList } from "./components/SessionList";
+import { StateNotices } from "./components/StateNotices";
+import { trackAppliedContext } from "./services/projectContext";
+import { repoInputs, toRecoveryBinding } from "./services/sessionLifecycle";
 import { SplitWidgetPanel } from "./components/SplitWidgetPanel";
-import { SplitSwapProvider } from "./components/SplitSwapLayout";
+import { TitleBar } from "./components/TitleBar";
+import { StatusBar } from "./components/StatusBar";
+import { QuitDialog } from "./components/QuitDialog";
+import { useWindowIntegration } from "./hooks/useWindowIntegration";
+import { SessionDetailProvider } from "./components/SessionDetailDock";
+import { DevErrorOverlay } from "./components/DevErrorOverlay";
+import { PaneSplitter } from "./components/ui/PaneSplitter";
 import { WorkbenchSidebar } from "./workbench/WorkbenchSidebar";
 import { WorkbenchCenter } from "./workbench/WorkbenchCenter";
 // 设置面板按需加载：它只在用户打开设置时才需要，
 // 静态引入会把它连同依赖一起塞进首屏 chunk。
 const Settings = lazy(() => import("./components/Settings"));
+import { useSessionStatusEvents } from "./hooks/useSessionStatusEvents";
 import { ensureI18n, getLocaleDirection, resolveEffectiveLocale, useAppI18n } from "./i18n";
-import { useSessionStore, type DiffFile, type ClaudeSession } from "./store/sessionStore";
+import { useSessionStore, type ClaudeSession } from "./store/sessionStore";
 import {
   useSettingsStore,
   isGlassTheme,
+  GLASS_SUPPORTED,
   type ThemeMode,
 } from "./store/settingsStore";
 import { useWorkspaceStore } from "./store/workspaceStore";
 import { useWorkbenchStore } from "./store/workbenchStore";
-import { useScmStore } from "./store/scmStore";
+import { refreshScm, setScmWatchError } from "./services/scmCommands";
+import { notifyWatchBatch } from "./services/watchEvents";
+import { suspendIdleSessions } from "./services/sessionSuspend";
 import { useExplorerStore, type ExplorerEntry } from "./store/explorerStore";
 import { useEditorStore } from "./store/editorStore";
+import { EditorOverlays } from "./components/editor/EditorOverlays";
 import { useShallow } from "zustand/react/shallow";
 
 const spring = { type: "spring" as const, stiffness: 320, damping: 28, mass: 1 };
-const MAX_FRONTEND_ERROR_LOGS = 50;
 
 function getExplorerSyncSelection(state: ReturnType<typeof useEditorStore.getState>) {
   return Object.fromEntries(
@@ -44,14 +56,6 @@ function getExplorerSyncSelection(state: ReturnType<typeof useEditorStore.getSta
   );
 }
 
-interface FrontendErrorLog {
-  id: number;
-  source: "window.error" | "unhandledrejection" | "console.error" | "explore-boundary";
-  message: string;
-  stack?: string | null;
-  detail?: string | null;
-}
-
 interface BackfilledSessionBinding {
   sessionId: string;
   providerSessionId: string;
@@ -64,37 +68,19 @@ interface WorkspaceSessionBootstrap {
 
 export default function App() {
   const { t } = useAppI18n();
-  // 只订阅用到的字段。App 是整棵树的根，整店订阅意味着
-  // sessionOrderByWorkspace、splitCardItemIdsBySlot 之类的变化
-  // 也会让整个界面重渲染。
-  const {
-    sessions,
-    activeSessionId,
-    expandedSessionId,
-    appendOutput,
-    updateSession,
-    setDiffFiles,
-    setActiveSession,
-    setExpandedSession,
-  } = useSessionStore(
-    useShallow((s) => ({
-      sessions: s.sessions,
-      activeSessionId: s.activeSessionId,
-      expandedSessionId: s.expandedSessionId,
-      appendOutput: s.appendOutput,
-      updateSession: s.updateSession,
-      setDiffFiles: s.setDiffFiles,
-      setActiveSession: s.setActiveSession,
-      setExpandedSession: s.setExpandedSession,
-    }))
-  );
-  const setScmSnapshot = useScmStore((s) => s.setSnapshot);
-  const setScmStatus = useScmStore((s) => s.setStatus);
-  const setScmDiffOverride = useScmStore((s) => s.setDiffOverride);
+  useWindowIntegration();
+  // App is the root of the tree, so it subscribes to single fields and single sessions.
+  // Selecting the sessions array would rerender everything on every status change.
+  const updateSession = useSessionStore((s) => s.updateSession);
+  const setActiveSession = useSessionStore((s) => s.setActiveSession);
+  const setExpandedSession = useSessionStore((s) => s.setExpandedSession);
+  useSessionStatusEvents();
 
-  const settings = useSettingsStore((s) => s.settings);
+  const theme = useSettingsStore((s) => s.settings.theme);
+  const localeSetting = useSettingsStore((s) => s.settings.locale);
+  const splitSidebarWidth = useSettingsStore((s) => s.settings.splitPaneSidebarWidth);
   const patchSettings = useSettingsStore((s) => s.patchSettings);
-  const effectiveLocale = resolveEffectiveLocale(settings.locale);
+  const effectiveLocale = resolveEffectiveLocale(localeSetting);
   const direction = getLocaleDirection(effectiveLocale);
   const settingsOpen = useSettingsStore((s) => s.settingsOpen);
   const closeSettings = useSettingsStore((s) => s.closeSettings);
@@ -102,7 +88,7 @@ export default function App() {
   const sidebarSection = useWorkbenchStore((s) => s.sidebarSection);
   const focusSession = useWorkbenchStore((s) => s.focusSession);
   const focusedSessionId = useWorkbenchStore((s) => s.focusedSessionId);
-  const isGlass = isGlassTheme(settings.theme);
+  const isGlass = isGlassTheme(theme);
   const isSubPageOpen = settingsOpen;
   const refreshInFlightRef = useRef<Record<string, Promise<void> | null>>({});
   const refreshQueuedRef = useRef<Record<string, boolean>>({});
@@ -113,78 +99,6 @@ export default function App() {
   const MIN_REFRESH_INTERVAL = 400;
   const startedWatcherSessionsRef = useRef<Set<string>>(new Set());
   const watchedWorkdirBySessionRef = useRef<Record<string, string>>({});
-  const [frontendErrorLogs, setFrontendErrorLogs] = useState<FrontendErrorLog[]>([]);
-  const frontendErrorIdRef = useRef(1);
-
-  const pushFrontendErrorLog = useCallback((log: Omit<FrontendErrorLog, "id">) => {
-    setFrontendErrorLogs((current) => {
-      const next = [{ id: frontendErrorIdRef.current++, ...log }, ...current];
-      return next.slice(0, MAX_FRONTEND_ERROR_LOGS);
-    });
-  }, []);
-
-  useEffect(() => {
-    const originalConsoleError = console.error;
-    console.error = (...args: unknown[]) => {
-      pushFrontendErrorLog({
-        source: "console.error",
-        message: args.map((value) => {
-          if (value instanceof Error) return value.message;
-          if (typeof value === "string") return value;
-          try {
-            return JSON.stringify(value, null, 2) ?? String(value);
-          } catch {
-            // 循环引用等无法序列化的对象不能让日志记录本身抛错
-            return String(value);
-          }
-        }).join(" "),
-        stack: args.find((value) => value instanceof Error) instanceof Error ? (args.find((value) => value instanceof Error) as Error).stack ?? null : null,
-        detail: null,
-      });
-      originalConsoleError(...args);
-    };
-
-    const handleWindowError = (event: ErrorEvent) => {
-      pushFrontendErrorLog({
-        source: "window.error",
-        message: event.message,
-        stack: event.error instanceof Error ? event.error.stack ?? null : null,
-        detail: `${event.filename}:${event.lineno}:${event.colno}`,
-      });
-    };
-
-    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
-      const reason = event.reason;
-      pushFrontendErrorLog({
-        source: "unhandledrejection",
-        message: reason instanceof Error ? reason.message : String(reason),
-        stack: reason instanceof Error ? reason.stack ?? null : null,
-        detail: null,
-      });
-    };
-
-    const handleExploreBoundary = (nativeEvent: Event) => {
-      const customEvent = nativeEvent as CustomEvent<{ message: string; stack?: string | null }>;
-      pushFrontendErrorLog({
-        source: "explore-boundary",
-        message: customEvent.detail?.message ?? t("notifications.unknownError"),
-        stack: customEvent.detail?.stack ?? null,
-        detail: null,
-      });
-    };
-
-    window.addEventListener("error", handleWindowError);
-    window.addEventListener("unhandledrejection", handleUnhandledRejection);
-    window.addEventListener("explore-boundary-error", handleExploreBoundary as EventListener);
-
-    return () => {
-      console.error = originalConsoleError;
-      window.removeEventListener("error", handleWindowError);
-      window.removeEventListener("unhandledrejection", handleUnhandledRejection);
-      window.removeEventListener("explore-boundary-error", handleExploreBoundary as EventListener);
-    };
-  }, [pushFrontendErrorLog]);
-
   // ── 主题注入：根据 settings.theme 向 :root 写入 CSS 变量 ──────
   useEffect(() => {
     void ensureI18n(effectiveLocale);
@@ -202,7 +116,7 @@ export default function App() {
       document.documentElement.setAttribute("data-theme", mode);
     };
 
-    if (settings.theme === "system") {
+    if (theme === "system") {
       // 跟随系统
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       applyTheme(mq.matches ? "dark" : "light");
@@ -210,14 +124,14 @@ export default function App() {
       mq.addEventListener("change", listener);
       return () => mq.removeEventListener("change", listener);
     } else {
-      applyTheme(settings.theme);
+      applyTheme(theme);
     }
-  }, [settings.theme]);
+  }, [theme]);
 
   useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (!GLASS_SUPPORTED || !("__TAURI_INTERNALS__" in window)) return;
 
-    if (settings.theme === "glass") {
+    if (theme === "glass") {
       setLiquidGlassEffect({
         cornerRadius: 24,
         variant: GlassMaterialVariant.Clear,
@@ -226,7 +140,7 @@ export default function App() {
     }
 
     setLiquidGlassEffect({ enabled: false }).catch(() => {});
-  }, [settings.theme]);
+  }, [theme]);
 
   // ── 切换 Workspace 时自动将 activeSession 切换到该 Workspace 的第一个 session ──
   useEffect(() => {
@@ -245,16 +159,21 @@ export default function App() {
   }, [activeWorkspaceId]);
 
   // activeSession 必须属于当前 workspace，防止切换后仍显示旧 workspace 的内容
-  const activeSession = sessions.find(
-    (s) => s.id === activeSessionId && s.workspaceId === activeWorkspaceId
-  );
-  const expandedSession = sessions.find((s) => s.id === expandedSessionId) ?? null;
-  const visibleSplitSessionId = expandedSession?.workspaceId === activeWorkspaceId
-    ? expandedSession.id
-    : null;
-  const workbenchSession = sessions.find(
-    (s) => s.id === focusedSessionId && s.workspaceId === activeWorkspaceId
-  ) ?? activeSession ?? null;
+  const activeSession = useSessionStore(useShallow((s) => {
+    const session = s.sessions.find((item) => item.id === s.activeSessionId && item.workspaceId === activeWorkspaceId);
+    return session ? { id: session.id, workdir: session.workdir } : null;
+  }));
+  const workbenchSession = useSessionStore((s) => {
+    const inWorkspace = (id: string | null) =>
+      s.sessions.find((item) => item.id === id && item.workspaceId === activeWorkspaceId);
+    return inWorkspace(focusedSessionId) ?? inWorkspace(s.activeSessionId) ?? null;
+  });
+  const workbenchSessionId = workbenchSession?.id;
+  const workbenchWorkdir = workbenchSession?.workdir;
+  const expandedElsewhere = useSessionStore((s) => {
+    const expanded = s.sessions.find((item) => item.id === s.expandedSessionId);
+    return !!expanded && expanded.workspaceId !== activeWorkspaceId;
+  });
 
   const refreshSessionDiff = useCallback((sessionId?: string | null, options?: { reloadExplorer?: boolean; reloadDirs?: string[] }) => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -300,22 +219,7 @@ export default function App() {
       const session = useSessionStore.getState().sessions.find((s) => s.id === targetId);
       if (!session) return;
 
-      await Promise.all([
-        invoke("get_git_status", {
-          sessionId: session.id,
-          workdir: session.workdir,
-        }),
-        session.baseBranch
-          ? invoke("get_git_diff_session_worktree", {
-              sessionId: session.id,
-              workdir: session.workdir,
-              baseBranch: session.baseBranch,
-            })
-          : invoke("get_git_diff", {
-              sessionId: session.id,
-              workdir: session.workdir,
-            }),
-      ]).catch(() => {});
+      await refreshScm(session.id);
 
       if (options?.reloadDirs && options.reloadDirs.length > 0) {
         await reloadExplorerDirectories(session.id, options.reloadDirs).catch(() => {});
@@ -361,8 +265,9 @@ export default function App() {
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
 
-    const visibleSessions = [activeSession, workbenchSession].filter((session): session is ClaudeSession => !!session);
-    const nextWatchMap = new Map(visibleSessions.map((session) => [session.id, session.workdir]));
+    const nextWatchMap = new Map<string, string>();
+    if (activeSession) nextWatchMap.set(activeSession.id, activeSession.workdir);
+    if (workbenchSessionId && workbenchWorkdir !== undefined) nextWatchMap.set(workbenchSessionId, workbenchWorkdir);
 
     nextWatchMap.forEach((workdir, sessionId) => {
       const knownWorkdir = watchedWorkdirBySessionRef.current[sessionId];
@@ -375,7 +280,26 @@ export default function App() {
       }
       watchedWorkdirBySessionRef.current[sessionId] = workdir;
       startedWatcherSessionsRef.current.add(sessionId);
-      void invoke("start_git_watch", { sessionId, workdir }).catch(() => {});
+      invoke("start_git_watch", { sessionId, workdir })
+        .then(() => {
+          const currentWorkdir = watchedWorkdirBySessionRef.current[sessionId];
+          if (currentWorkdir === workdir) {
+            setScmWatchError(sessionId, null);
+            // 补上监听启动前错过的变化
+            refreshSessionDiff(sessionId);
+          } else if (currentWorkdir) {
+            // 目录在启动期间换过（例如 worktree 刚建好），迟到的旧监听会顶掉新的
+            void invoke("start_git_watch", { sessionId, workdir: currentWorkdir }).catch(() => {});
+          } else {
+            void invoke("stop_git_watch", { sessionId }).catch(() => {});
+          }
+        })
+        .catch((error) => {
+          // 允许下次切回该会话时重试
+          if (watchedWorkdirBySessionRef.current[sessionId] !== workdir) return;
+          startedWatcherSessionsRef.current.delete(sessionId);
+          setScmWatchError(sessionId, error);
+        });
     });
 
     [...startedWatcherSessionsRef.current].forEach((sessionId) => {
@@ -384,7 +308,7 @@ export default function App() {
       delete watchedWorkdirBySessionRef.current[sessionId];
       void invoke("stop_git_watch", { sessionId }).catch(() => {});
     });
-  }, [activeSession, workbenchSession]);
+  }, [activeSession, workbenchSessionId, workbenchWorkdir, refreshSessionDiff]);
 
   useEffect(() => () => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -395,124 +319,60 @@ export default function App() {
     watchedWorkdirBySessionRef.current = {};
   }, []);
 
-  // ── Esc 关闭 ──────────────────────────────────────────────
-  // Esc 在输入框 / 编辑器 / 终端内属于“取消当前操作”，不应顺带隐藏整个窗口。
+  // ── Esc ───────────────────────────────────────────────────
+  // Esc 在输入框 / 编辑器 / 终端内属于“取消当前操作”，不应顺带离开当前视图。
   const escapeShouldStayInPlace = (target: EventTarget | null) => {
     if (!(target instanceof Element)) return false;
     return Boolean(
       target.closest(
-        "input, textarea, select, [contenteditable='true'], .ci-pty-terminal, .xterm, .monaco-editor, [data-esc-local='true']"
+        "input, textarea, select, [contenteditable='true'], .ci-pty-terminal, .xterm, .cm-editor, [data-esc-local='true']"
       )
     );
   };
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // A modal dialog closes itself on Esc.
+      if (document.querySelector("dialog[open]")) return;
       if (settingsOpen) {
         closeSettings();
         return;
       }
-      if (sidebarSection !== "sessions") {
-        useWorkbenchStore.getState().resetWorkbenchMode();
-        return;
-      }
-      if (escapeShouldStayInPlace(e.target)) return;
-      invoke("close_popup").catch(() => {});
+      if (e.defaultPrevented || escapeShouldStayInPlace(e.target)) return;
+      if (sidebarSection !== "sessions") useWorkbenchStore.getState().resetWorkbenchMode();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [settingsOpen, closeSettings, sidebarSection]);
 
-  // ── 浮窗位置 / 大小记忆：用户拖动/调整后防抖 500ms 写盘 ──
-  // 注意：只在基础状态（非展开）下保存，展开状态是临时的，不应覆盖记忆。
-  // expandedSessionId 不为 null 表示终端面板已展开。
-  const boundsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const suppressBoundsPersistenceRef = useRef(false);
-
+  // ── 点击通知或托盘中的会话时，展开对应 session ──
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
-
-    const win = getCurrentWindow();
-
-    // onMoved payload = PhysicalPosition { x, y }（物理像素）
-    // onResized payload = PhysicalSize { width, height }（物理像素）
-    // 直接从 payload 读取，无需额外异步调用。
-    const debouncedSave = (physX: number, physY: number, physW: number, physH: number) => {
-      // 仅 overlay 展开状态下跳过，避免把临时放大的尺寸写盘
-      if (suppressBoundsPersistenceRef.current) return;
-      if (boundsTimerRef.current) clearTimeout(boundsTimerRef.current);
-      boundsTimerRef.current = setTimeout(async () => {
-        try {
-          const scaleFactor = await win.scaleFactor();
-          await invoke("save_popup_bounds", {
-            x: physX / scaleFactor,
-            y: physY / scaleFactor,
-            width: physW / scaleFactor,
-            height: physH / scaleFactor,
-          });
-        } catch {
-          // 静默失败
-        }
-      }, 500);
-    };
-
-    // onMoved：payload 只有位置，宽高需读当前值
-    const unlistenMoved = win.onMoved(async ({ payload: pos }) => {
-      if (suppressBoundsPersistenceRef.current) return;
-      try {
-        const size = await win.innerSize();
-        debouncedSave(pos.x, pos.y, size.width, size.height);
-      } catch { /* 静默 */ }
-    });
-
-    // onResized：payload 只有尺寸，位置需读当前值
-    const unlistenResized = win.onResized(async ({ payload: size }) => {
-      if (suppressBoundsPersistenceRef.current) return;
-      try {
-        const pos = await win.outerPosition();
-        debouncedSave(pos.x, pos.y, size.width, size.height);
-      } catch { /* 静默 */ }
-    });
-
-    return () => {
-      if (boundsTimerRef.current) clearTimeout(boundsTimerRef.current);
-      unlistenMoved.then((f) => f()).catch(() => {});
-      unlistenResized.then((f) => f()).catch(() => {});
-    };
-  }, []);
-
-  // ── 弹窗重新显示时（托盘点击），保持当前界面状态（PTY 或菜单）──
-  // 不再强制收起 PTY，让用户留在上次的位置
-
-  // ── 通知点击唤起弹窗时，展开最近活跃的 session ──
-  useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    const unlisten = listen<{ session_id?: string | null }>("popup-focused", ({ payload }) => {
-      const sid = payload?.session_id?.trim();
-      const { activeSessionId: aid, sessions: ss } = useSessionStore.getState();
-      const target =
-        sid && ss.some((s) => s.id === sid)
-          ? sid
-          : (aid ?? ss[ss.length - 1]?.id ?? null);
-      if (target) {
-        requestAnimationFrame(() => {
-          setActiveSession(target);
-          setExpandedSession(target);
-          focusSession(target);
-          refreshSessionDiff(target);
-        });
-      }
+    const unlisten = listen<{ session_id: string }>("session-focus-requested", ({ payload }) => {
+      const target = useSessionStore.getState().sessions.find((s) => s.id === payload.session_id);
+      if (!target) return;
+      closeSettings();
+      // The session view only shows sessions of the active workspace.
+      if (target.workspaceId) useWorkspaceStore.getState().setActiveWorkspace(target.workspaceId);
+      requestAnimationFrame(() => {
+        setActiveSession(target.id);
+        setExpandedSession(target.id);
+        useWorkbenchStore.getState().showSessionSurface(target.id);
+        refreshSessionDiff(target.id);
+      });
     });
     return () => { unlisten.then((f) => f()).catch(() => {}); };
-  }, [setExpandedSession, refreshSessionDiff]);
+  }, [closeSettings, setActiveSession, setExpandedSession, refreshSessionDiff]);
+
+  useEffect(() => trackAppliedContext(), []);
 
   // ── 启动时批量信任所有已有 workspace 目录（写入 claude settings）──
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
     const { workspaces } = useWorkspaceStore.getState();
-    workspaces.forEach((ws) => {
-      invoke("trust_workspace", { path: ws.path }).catch(() => {});
+    repoInputs(workspaces).forEach(({ workspacePath }) => {
+      invoke("trust_workspace", { path: workspacePath }).catch(() => {});
     });
   }, []);
 
@@ -523,36 +383,18 @@ export default function App() {
     let cancelled = false;
 
     (async () => {
-      const workspaces = useWorkspaceStore.getState().workspaces;
-      const workspaceInputs = workspaces.map((workspace) => ({
-        workspaceId: workspace.id,
-        workspacePath: workspace.path,
-      }));
       const knownIds = new Set(useSessionStore.getState().sessions.map((s) => s.id));
 
-      // 回填候选只会来自已经在 store 里的 session：恢复出来的 session 一定带
-      // providerSessionId，永远不满足候选条件，而恢复本身会跳过已存在的 id，
-      // 所以在调用前算候选和原来在恢复之后算是等价的。
-      const backfillCandidates = useSessionStore
-        .getState()
-        .sessions
-        .filter((session) => {
-          if (!session.worktreePath?.trim()) return false;
-          if (session.providerSessionId?.trim()) return false;
-          return session.runner.type === "claude-code" || session.runner.type === "codex";
-        })
-        .map((session) => ({
-          sessionId: session.id,
-          runnerType: session.runner.type,
-          worktreePath: session.worktreePath ?? null,
-          providerSessionId: session.providerSessionId ?? null,
-        }));
-
+      // 所有 session 的事实都写进恢复绑定；缺会话 ID 的由后端顺带回填。
       const bootstrap = await invoke<WorkspaceSessionBootstrap>("bootstrap_workspace_sessions", {
-        workspaces: workspaceInputs,
+        workspaces: repoInputs(useWorkspaceStore.getState().workspaces),
         existingSessionIds: [...knownIds],
-        sessions: backfillCandidates,
-      }).catch(() => null);
+        sessions: useSessionStore.getState().sessions.map(toRecoveryBinding),
+        worktreeLocation: useSettingsStore.getState().settings.worktreeLocation || null,
+      }).catch((e) => {
+        console.warn("[ui-state] session bootstrap failed:", e);
+        return null;
+      });
 
       if (cancelled || !bootstrap) return;
 
@@ -572,108 +414,48 @@ export default function App() {
     };
   }, [updateSession]);
 
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const timer = setInterval(() => {
+      suspendIdleSessions().catch((error) => console.warn("[suspend]", error));
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
   // ── 监听 Rust 侧事件 ──────────────────────────────────────
   useEffect(() => {
     // 非 Tauri 环境（纯浏览器 dev）下 listen 会因为缺少 __TAURI_INTERNALS__ 而报错，跳过
     if (!("__TAURI_INTERNALS__" in window)) return;
 
-    // 旧接口：claude-output（claude-code CLI）
-    const u1 = listen<{ session_id: string; line: string }>(
-      "claude-output",
-      ({ payload }) => appendOutput(payload.session_id, payload.line)
-    );
-
-    // 新接口：runner-output（统一 Runner）
-    const u2 = listen<{ session_id: string; line: string }>(
-      "runner-output",
-      ({ payload }) => appendOutput(payload.session_id, payload.line)
-    );
-
-    // Runner 完成
-    const u3 = listen<{ session_id: string; error?: string }>(
-      "runner-done",
-      ({ payload }) => {
-        if (payload.error) {
-          updateSession(payload.session_id, { status: "error", currentTask: payload.error });
-        } else {
-          updateSession(payload.session_id, { status: "done", currentTask: "已完成" });
-        }
-        refreshSessionDiff(payload.session_id);
-      }
-    );
-
-    // 旧接口：claude-status
-    const u4 = listen<{ session_id: string; status: string; task: string }>(
-      "claude-status",
-      ({ payload }) => {
-        updateSession(payload.session_id, {
-          status: payload.status as Parameters<typeof updateSession>[1]["status"],
-          currentTask: payload.task,
-        });
-      }
-    );
-
-    // git diff 更新
-    const u5 = listen<{ session_id: string; files: DiffFile[] }>(
-      "diff-update",
-      ({ payload }) => {
-        setDiffFiles(payload.session_id, payload.files);
-        setScmSnapshot(payload.session_id, payload.files);
-      }
-    );
-
-    const u5b = listen<{ session_id: string; groups: import("./store/scmStore").ScmStatusGroups }>(
-      "scm-status-update",
-      ({ payload }) => {
-        setScmStatus(payload.session_id, payload.groups);
-      }
-    );
-
-    const u5c = listen<{ session_id: string; mode: string; file: DiffFile }>(
-      "scm-diff-side-update",
-      ({ payload }) => {
-        if (payload.mode === "staged" || payload.mode === "unstaged") {
-          setScmDiffOverride(payload.session_id, payload.file);
-        }
-      }
-    );
-
-    const u5d = listen<{ session_id: string; reason?: string; event_type?: "create" | "delete" | "rename" | "change" | "git" | "batch"; paths?: string[]; reload_dirs?: string[]; path_kinds?: Record<string, ExplorerEntry["kind"]>; rename_pairs?: Array<{ oldPath: string; newPath: string }> }>(
+    const u5d = listen<{ session_id: string; event_type?: "create" | "delete" | "rename" | "change" | "git" | "batch"; paths?: string[]; rescan?: boolean; reload_dirs?: string[]; path_kinds?: Record<string, ExplorerEntry["kind"]>; rename_pairs?: Array<{ oldPath: string; newPath: string }> }>(
       "scm-refresh-requested",
       ({ payload }) => {
         const eventType = payload.event_type ?? "batch";
-        const graphPatched = useExplorerStore.getState().applyWatcherEvent(payload.session_id, {
+        const paths = payload.paths ?? [];
+        useExplorerStore.getState().applyWatcherEvent(payload.session_id, {
           eventType,
-          paths: payload.paths ?? [],
+          paths,
           pathKinds: payload.path_kinds,
           renamePairs: payload.rename_pairs,
         });
 
-        const reloadDirs = filterVisibleExplorerDirectories(payload.session_id, payload.reload_dirs ?? []);
-        const shouldRefreshScmOnly = eventType === "git" || eventType === "batch" || (payload.paths?.length ?? 0) === 0;
-        if (reloadDirs.length > 0) {
-          refreshSessionDiff(payload.session_id, { reloadDirs });
-          return;
-        }
+        // 切换分支、拉取之类只报告 git 状态变化，但文件内容可能都变了
+        notifyWatchBatch(payload.session_id, payload.rescan ? [] : paths);
 
-        if (!graphPatched && shouldRefreshScmOnly) {
-          refreshSessionDiff(payload.session_id);
-        }
+        const reloadDirs = filterVisibleExplorerDirectories(payload.session_id, payload.reload_dirs ?? []);
+        refreshSessionDiff(payload.session_id, payload.rescan ? { reloadExplorer: true } : { reloadDirs });
       }
     );
 
-    // PTY 退出：将 running/waiting/suspended 状态的 session 标记为 done
-    // SessionPanel 关闭后不再常驻，此处补全全局兜底监听
+    // PTY 退出：将 session 标记为 done（保留 error）
+    // 后端保证旧进程的退出事件先于同 id 的新启动发出，因此可以立即更新状态
     const u6 = listen<{ session_id: string }>(
       "pty-exit",
       ({ payload }) => {
-        // 延迟 1.2s 与 SessionPanel 内的逻辑保持一致
-        setTimeout(() => {
-          const s = useSessionStore.getState().sessions.find((x) => x.id === payload.session_id);
-          if (s && (s.status === "running" || s.status === "waiting" || s.status === "suspended")) {
-            updateSession(payload.session_id, { status: "done" });
-          }
-        }, 1200);
+        const s = useSessionStore.getState().sessions.find((x) => x.id === payload.session_id);
+        if (s && s.status !== "done" && s.status !== "error" && s.status !== "suspended") {
+          updateSession(payload.session_id, { status: "done" });
+        }
       }
     );
 
@@ -685,11 +467,9 @@ export default function App() {
         const session = useSessionStore
           .getState()
           .sessions.find((x) => x.id === payload.session_id);
-        const existing = session?.providerSessionId?.trim();
-        // 避免被“新建但空壳”的 provider 会话覆盖已有可恢复会话 ID
-        if (existing && existing !== payload.provider_session_id) {
-          return;
-        }
+        // id 变化是正常的（/clear、/resume）。后端只在会话自身的 CLI 真正开始工作后
+        // 才发出此事件，空壳会话和嵌套启动的 CLI 不会走到这里。
+        if (session && session.runner.type !== payload.runner_type) return;
         updateSession(payload.session_id, {
           providerSessionId: payload.provider_session_id,
         });
@@ -705,9 +485,9 @@ export default function App() {
     );
 
     return () => {
-      [u1, u2, u3, u4, u5, u5b, u5c, u5d, u6, u7].forEach((p) => p.then((f) => f()).catch(() => {}));
+      [u5d, u6, u7].forEach((p) => p.then((f) => f()).catch(() => {}));
     };
-  }, [appendOutput, updateSession, setDiffFiles, setScmSnapshot, setScmStatus, setScmDiffOverride, refreshSessionDiff]);
+  }, [updateSession, refreshSessionDiff]);
 
   // ── 会话切换时主动拉一次 Diff（覆盖非 running / 外部改动场景）──
   useEffect(() => {
@@ -717,81 +497,9 @@ export default function App() {
 
   useEffect(() => {
     if (sidebarSection === "sessions") return;
-    if (workbenchSession) return;
+    if (workbenchSessionId) return;
     useWorkbenchStore.getState().resetWorkbenchMode();
-  }, [sidebarSection, workbenchSession]);
-
-  const splitSidebarWidth = settings.splitPaneSidebarWidth;
-  const splitWidgetPanelWidth = settings.splitWidgetPanelWidth;
-  const splitWidgetPanelCollapsed = settings.splitWidgetPanelCollapsed;
-
-  const handleSplitPanePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = splitSidebarWidth;
-    const minWidth = 280;
-    const maxWidth = 560;
-
-    // 按帧合并：pointermove 每秒能触发上百次，
-    // 每次都写 store 会连带触发持久化与整棵树的重渲染。
-    let frame: number | null = null;
-    let nextWidth = startWidth;
-
-    const applyWidth = () => {
-      frame = null;
-      patchSettings({ splitPaneSidebarWidth: nextWidth });
-    };
-
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      nextWidth = Math.min(maxWidth, Math.max(minWidth, Math.round(startWidth + moveEvent.clientX - startX)));
-      if (frame === null) frame = requestAnimationFrame(applyWidth);
-    };
-
-    const handlePointerUp = () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      applyWidth();
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUp);
-    };
-
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUp);
-  }, [patchSettings, splitSidebarWidth]);
-
-  const handleWidgetPanePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = splitWidgetPanelWidth;
-    const minWidth = 220;
-    const maxWidth = 720;
-
-    // 同上：按帧合并 pointermove，避免每次移动都写 store
-    let frame: number | null = null;
-    let nextWidth = startWidth;
-
-    const applyWidth = () => {
-      frame = null;
-      patchSettings({
-        splitWidgetPanelWidth: nextWidth,
-        splitWidgetPanelCollapsed: false,
-      });
-    };
-
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      nextWidth = Math.min(maxWidth, Math.max(minWidth, Math.round(startWidth - (moveEvent.clientX - startX))));
-      if (frame === null) frame = requestAnimationFrame(applyWidth);
-    };
-
-    const handlePointerUp = () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      applyWidth();
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUp);
-    };
-
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUp);
-  }, [patchSettings, splitWidgetPanelWidth]);
+  }, [sidebarSection, workbenchSessionId]);
 
   const menuContent = (
     <div style={{
@@ -800,10 +508,10 @@ export default function App() {
       overflowY: "auto",
       overflowX: "hidden",
       position: "relative",
-      scrollbarWidth: "none",
       zIndex: 1,
     }}>
       <div style={{ padding: "6px 18px 4px" }}>
+        <StateNotices />
         <WorkspaceStack />
       </div>
 
@@ -833,73 +541,8 @@ export default function App() {
         boxSizing: "border-box",
         background: "transparent",
       }}>
-        {import.meta.env.DEV && frontendErrorLogs.length > 0 && (
-          <div style={{
-            position: "fixed",
-            right: 12,
-            bottom: 36,
-            width: 420,
-            maxHeight: 260,
-            overflow: "auto",
-            zIndex: 9999,
-            border: "1px solid var(--ci-toolbar-border)",
-            background: "rgba(20,20,24,0.96)",
-            color: "var(--ci-text)",
-            fontSize: 11,
-            lineHeight: 1.5,
-            boxShadow: "0 12px 30px rgba(0,0,0,0.28)",
-          }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 10px", borderBottom: "1px solid var(--ci-toolbar-border)", position: "sticky", top: 0, background: "rgba(20,20,24,0.98)" }}>
-              <span style={{ fontWeight: 700, color: "var(--ci-deleted-text)" }}>{t("app.frontendErrors")}</span>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <button
-                  onClick={() => {
-                    const content = frontendErrorLogs.map((log) => [
-                      `[${log.source}] ${log.message}`,
-                      log.detail ?? "",
-                      log.stack ?? "",
-                    ].filter(Boolean).join("\n")).join("\n\n---\n\n");
-                    void navigator.clipboard.writeText(content).catch(() => {});
-                  }}
-                  style={{ background: "none", border: "none", color: "var(--ci-text-dim)", cursor: "pointer", fontSize: 11 }}
-                >
-                  {t("app.copyAll")}
-                </button>
-                <button
-                  onClick={() => setFrontendErrorLogs([])}
-                  style={{ background: "none", border: "none", color: "var(--ci-text-dim)", cursor: "pointer", fontSize: 11 }}
-                >
-                  {t("common.clear")}
-                </button>
-              </div>
-            </div>
-            <div style={{ padding: 10, display: "flex", flexDirection: "column", gap: 10 }}>
-              {frontendErrorLogs.map((log) => (
-                <div key={log.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.06)", paddingBottom: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <div style={{ color: "var(--ci-yellow)", fontWeight: 600 }}>{log.source}</div>
-                    <button
-                      onClick={() => {
-                        const content = [
-                          `[${log.source}] ${log.message}`,
-                          log.detail ?? "",
-                          log.stack ?? "",
-                        ].filter(Boolean).join("\n");
-                        void navigator.clipboard.writeText(content).catch(() => {});
-                      }}
-                      style={{ background: "none", border: "none", color: "var(--ci-text-dim)", cursor: "pointer", fontSize: 10, padding: 0 }}
-                    >
-                      {t("common.copy")}
-                    </button>
-                  </div>
-                  <div style={{ marginTop: 4, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{log.message}</div>
-                  {log.detail && <div style={{ marginTop: 4, color: "var(--ci-text-dim)", whiteSpace: "pre-wrap" }}>{log.detail}</div>}
-                  {log.stack && <pre style={{ marginTop: 6, whiteSpace: "pre-wrap", color: "var(--ci-text-dim)", fontSize: 10 }}>{log.stack}</pre>}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        {import.meta.env.DEV && <DevErrorOverlay />}
+        <EditorOverlays session={workbenchSession} />
         <motion.div
           transition={spring}
           style={{
@@ -917,15 +560,19 @@ export default function App() {
             isolation: "isolate",
           }}
         >
+          <TitleBar />
           <div style={{
+            position: "relative",
             display: "flex",
             flex: 1,
             minHeight: 0,
             flexDirection: "column",
           }}>
-            <Suspense fallback={null}>
-              <Settings />
-            </Suspense>
+            {settingsOpen && (
+              <Suspense fallback={null}>
+                <Settings />
+              </Suspense>
+            )}
 
             <div
               style={{
@@ -938,8 +585,8 @@ export default function App() {
                 visibility: isSubPageOpen ? "hidden" : "visible",
               }}
             >
-              <SplitSwapProvider
-                sessionDetailEmptyState={
+              <SessionDetailProvider
+                emptyState={
                   <div style={{
                     height: "100%",
                     display: "flex",
@@ -958,7 +605,7 @@ export default function App() {
                       textAlign: "center",
                       lineHeight: 1.7,
                     }}>
-                      {expandedSessionId && !visibleSplitSessionId
+                      {expandedElsewhere
                         ? t("app.split.emptyOtherWorkspace")
                         : t("app.split.emptyPickSession")}
                     </div>
@@ -981,29 +628,14 @@ export default function App() {
                     />
                   </div>
 
-                  <div
-                    onPointerDown={handleSplitPanePointerDown}
-                    title={t("app.split.resizeSidebar")}
-                    style={{
-                      width: 10,
-                      marginInlineStart: -5,
-                      marginInlineEnd: -5,
-                      cursor: "col-resize",
-                      zIndex: 3,
-                      touchAction: "none",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <div style={{
-                      width: 2,
-                      height: "100%",
-                      background: "var(--ci-toolbar-border)",
-                      borderRadius: 999,
-                    }} />
-                  </div>
+                  <PaneSplitter
+                    label={t("app.split.resizeSidebar")}
+                    value={splitSidebarWidth}
+                    min={280}
+                    max={560}
+                    pane="start"
+                    onChange={(width) => patchSettings({ splitPaneSidebarWidth: width })}
+                  />
 
                   <div style={{ flex: 1, minWidth: 0, minHeight: 0, position: "relative", display: "flex", borderInlineStart: "1px solid var(--ci-toolbar-border)" }}>
                     <div style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
@@ -1011,87 +643,15 @@ export default function App() {
                     </div>
                   </div>
 
-                  {!splitWidgetPanelCollapsed && (
-                    <div
-                      onPointerDown={handleWidgetPanePointerDown}
-                      title={t("app.split.resizeWidgets")}
-                      style={{
-                        width: 10,
-                        marginInlineStart: -5,
-                        marginInlineEnd: -5,
-                        cursor: "col-resize",
-                        zIndex: 3,
-                        touchAction: "none",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <div style={{
-                        width: 2,
-                        height: "100%",
-                        background: "var(--ci-toolbar-border)",
-                        borderRadius: 999,
-                        opacity: 0.8,
-                      }} />
-                    </div>
-                  )}
-
-                  {splitWidgetPanelCollapsed ? (
-                    <div style={{
-                      width: 34,
-                      flexShrink: 0,
-                      borderInlineStart: "1px solid var(--ci-toolbar-border)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      background: "transparent",
-                    }}>
-                      <button
-                        onClick={() => patchSettings({ splitWidgetPanelCollapsed: false })}
-                        title={t("app.split.expandWidgets")}
-                        onMouseEnter={e => {
-                          e.currentTarget.style.color = "var(--ci-text)";
-                          e.currentTarget.style.opacity = "0.8";
-                        }}
-                        onMouseLeave={e => {
-                          e.currentTarget.style.color = "var(--ci-text-dim)";
-                          e.currentTarget.style.opacity = "1";
-                        }}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          color: "var(--ci-text-dim)",
-                          cursor: "pointer",
-                          fontSize: 10,
-                          fontWeight: 700,
-                          letterSpacing: "0.08em",
-                          textTransform: "uppercase",
-                          writingMode: "vertical-rl",
-                          padding: "0",
-                          transition: "color 0.12s, opacity 0.12s",
-                        }}
-                      >
-                        {t("app.split.widgets")}
-                      </button>
-                    </div>
-                  ) : (
-                    <div style={{
-                      width: splitWidgetPanelWidth,
-                      flexShrink: 0,
-                      minHeight: 0,
-                      background: isGlass ? "var(--ci-toolbar-bg)" : "transparent",
-                    }}>
-                      <SplitWidgetPanel />
-                    </div>
-                  )}
+                  <SplitWidgetPanel />
                 </div>
-              </SplitSwapProvider>
+              </SessionDetailProvider>
+              <StatusBar session={workbenchSession ?? undefined} />
             </div>
           </div>
         </motion.div>
       </div>
+      <QuitDialog />
     </>
   );
 }

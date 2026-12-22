@@ -1,17 +1,22 @@
 import { motion, AnimatePresence } from "framer-motion";
-import { invoke } from "@tauri-apps/api/core";
-import { memo, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useAppI18n } from "../i18n";
 import { NewSessionForm } from "./NewSessionForm";
+import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
+import { restartAndResume } from "../services/projectContext";
+import { hasNativeResumeBinding } from "../services/runnerCommands";
+import { refreshMissingFolders } from "../services/sessionLifecycle";
+import { contextStateOf, useProjectStore } from "../store/projectStore";
 import { ClaudeSession, SessionStatus, orderWorkspaceSessions, useSessionStore } from "../store/sessionStore";
 import { useWorkspaceStore, getWorkspaceColor } from "../store/workspaceStore";
-import { useShallow } from "zustand/react/shallow";
-import { useSettingsStore, RUNNER_LABELS, sanitizeRunnerConfig, isGlassTheme } from "../store/settingsStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
+import { useShallow } from "zustand/react/shallow";
+import { useSettingsStore, RUNNER_LABELS, isGlassTheme } from "../store/settingsStore";
 import { showExplorer, showSessionSurface } from "../services/workbenchCommands";
+import { canSuspend, suspendSession } from "../services/sessionSuspend";
 
 // ── 状态配置（使用 CSS 变量）────────────────────────────────
 const STATUS_CONFIG: Record<SessionStatus, {
@@ -78,11 +83,55 @@ function StatusDot({ status }: { status: SessionStatus }) {
   return <div style={{ width: 8, height: 8, borderRadius: "50%", background: dotColor, flexShrink: 0 }} />;
 }
 
+/// Shown on a running session whose project context changed, or could not be used at all.
+function ContextNotice({ session }: { session: ClaudeSession }) {
+  const { t, i18n } = useAppI18n();
+  const state = useProjectStore((s) => contextStateOf(session, s));
+  const error = useProjectStore((s) => s.applied[session.id]?.error);
+  if (state === "current") return null;
+
+  const canResume = hasNativeResumeBinding(session);
+  const blocked = session.status === "running" ? "projects.restartBusy" : canResume ? null : "projects.restartUnbound";
+  const errorKey = `projects.errors.${error?.code}`;
+  const hint = state === "stale"
+    ? t("projects.staleHint")
+    : [t(i18n.exists(errorKey) ? errorKey : "projects.errors.io"), error?.detail].filter(Boolean).join("\n");
+  return (
+    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 3, fontSize: 10 }}>
+      <span role="status" title={hint} style={{ color: "var(--ci-yellow-dark)", fontWeight: 600 }}>
+        {t(state === "stale" ? "projects.stale" : "projects.notApplied")}
+      </span>
+      <button
+        type="button"
+        disabled={!!blocked}
+        title={blocked ? t(blocked) : undefined}
+        onPointerDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          restartAndResume(session.id).catch((e) => console.warn("[projects] restart failed:", e));
+        }}
+        style={{
+          background: "none",
+          border: "none",
+          padding: 0,
+          fontSize: 10,
+          fontWeight: 600,
+          color: blocked ? "var(--ci-text-dim)" : "var(--ci-accent)",
+          cursor: blocked ? "default" : "pointer",
+        }}
+      >
+        {t("projects.restart")}
+      </button>
+    </div>
+  );
+}
+
 // ── Session 卡片 ─────────────────────────────────────────────
 // memo：列表里每张卡片都会因为父组件任意一次重渲染而重建。
 // 所有 prop 都是原始值或稳定回调，浅比较足够。
 const SessionCard = memo(function SessionCard({
-  session, isSelected, isOpened, accentColor, isGlass, showExpandButton, isDeleteConfirming, onClick, onCancelDelete, onExpand, onOpenExplore, onRemove, onRotateSuspend,
+  session, isSelected, isOpened, accentColor, isGlass, showExpandButton, folderMissing, onClick, onExpand, onOpenExplore, onRemove, onRotateSuspend,
 }: {
   session: ClaudeSession;
   isSelected: boolean;
@@ -90,9 +139,8 @@ const SessionCard = memo(function SessionCard({
   accentColor: string;
   isGlass: boolean;
   showExpandButton: boolean;
-  isDeleteConfirming: boolean;
+  folderMissing: boolean;
   onClick: () => void;
-  onCancelDelete: () => void;
   onExpand: () => void;
   onOpenExplore: () => void;
   onRemove: () => void;
@@ -107,11 +155,9 @@ const SessionCard = memo(function SessionCard({
   const isRunning = session.status === "running";
   const isError   = session.status === "error";
   const textShadow = isGlass ? "var(--ci-glass-text-shadow)" : "none";
-  const showActions = hovered || isSelected || isOpened || isDeleteConfirming;
-  const showSecondary = hovered || isSelected || isOpened || isDeleteConfirming;
-  const rowBackground = isDeleteConfirming
-    ? "var(--ci-deleted-bg)"
-    : isOpened
+  const showActions = hovered || isSelected || isOpened;
+  const showSecondary = hovered || isSelected || isOpened || folderMissing;
+  const rowBackground = isOpened
     ? "var(--ci-list-active-bg)"
     : hovered || isSelected
     ? "var(--ci-list-hover-bg)"
@@ -151,7 +197,7 @@ const SessionCard = memo(function SessionCard({
         padding: "6px 8px 6px 10px",
         borderRadius: 7,
         background: rowBackground,
-        border: isDeleteConfirming ? "1px solid rgba(255,59,48,0.24)" : "1px solid transparent",
+        border: "1px solid transparent",
         cursor: "pointer",
         position: "relative",
         overflow: "hidden",
@@ -217,7 +263,18 @@ const SessionCard = memo(function SessionCard({
           )}
         </div>
 
-        {showSecondary && (session.currentTask ? (
+        {showSecondary && (folderMissing ? (
+          <p title={session.workdir} style={{
+            margin: "1px 0 0",
+            fontSize: 10,
+            color: "var(--ci-deleted-text)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}>
+            {t("isolation.folderMissing")}
+          </p>
+        ) : session.currentTask ? (
           <p style={{
             margin: "1px 0 0",
             fontSize: 10,
@@ -241,72 +298,9 @@ const SessionCard = memo(function SessionCard({
             <span style={{ fontFamily: "monospace" }}>⎇ s-{session.id}</span>
           </p>
         ) : null)}
+        <ContextNotice session={session} />
       </div>
 
-      {isDeleteConfirming ? (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          onMouseDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            flexShrink: 0,
-          }}
-        >
-          <button
-            onClick={(e) => { e.stopPropagation(); onRemove(); }}
-            onMouseEnter={e => {
-              e.currentTarget.style.opacity = "0.8";
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.opacity = "1";
-            }}
-            style={{
-              background: "none",
-              border: "none",
-              padding: "3px 2px",
-              color: "var(--ci-red)",
-              fontSize: 10,
-              fontWeight: 600,
-              cursor: "pointer",
-              transition: "opacity 0.12s",
-            }}
-          >
-            {t("session.confirmDelete")}
-          </button>
-          <button
-            onClick={(e) => { e.stopPropagation(); setHovered(false); onCancelDelete(); }}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-            style={{
-              background: "none",
-              border: "none",
-              padding: "3px 2px",
-              color: "var(--ci-text-muted)",
-              fontSize: 10,
-              fontWeight: 600,
-              cursor: "pointer",
-              transition: "color 0.12s, opacity 0.12s",
-            }}
-            onMouseEnter={e => {
-              e.currentTarget.style.color = "var(--ci-text)";
-              e.currentTarget.style.opacity = "0.8";
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.color = "var(--ci-text-muted)";
-              e.currentTarget.style.opacity = "1";
-            }}
-          >
-            {t("common.cancel")}
-          </button>
-        </div>
-      ) : (
         <div style={{
           display: "flex",
           alignItems: "center",
@@ -316,7 +310,7 @@ const SessionCard = memo(function SessionCard({
           pointerEvents: showActions ? "auto" : "none",
           transition: "opacity 0.12s",
         }}>
-          {(isWaiting || isSuspended) && (
+          {((canSuspend(session) && !isOpened) || isSuspended) && (
             <button
               onClick={(e) => { e.stopPropagation(); onRotateSuspend(); }}
               onMouseDown={(e) => {
@@ -331,7 +325,7 @@ const SessionCard = memo(function SessionCard({
                 e.currentTarget.style.color = isSuspended ? "#6B7280" : "var(--ci-text-dim)";
                 e.currentTarget.style.opacity = "1";
               }}
-              title={isWaiting ? t("session.suspend") : t("session.resumeToWaiting")}
+              title={isWaiting ? t("session.suspendHint") : t("session.resumeHint")}
               style={{
                 background: "none",
                 border: "none",
@@ -398,7 +392,6 @@ const SessionCard = memo(function SessionCard({
             ✕
           </button>
         </div>
-      )}
     </motion.div>
   );
 });
@@ -429,38 +422,23 @@ export function SessionList() {
     activeSessionId,
     expandedSessionId,
     sessionOrderByWorkspace,
-    removeSession,
-    setActiveSession,
-    setExpandedSession,
-    addSession,
-    markWorktreeReady,
     reorderWorkspaceSessionsByVisibleMove,
-    updateSession,
   } = useSessionStore(
     useShallow((s) => ({
       sessions: s.sessions,
       activeSessionId: s.activeSessionId,
       expandedSessionId: s.expandedSessionId,
       sessionOrderByWorkspace: s.sessionOrderByWorkspace,
-      removeSession: s.removeSession,
-      setActiveSession: s.setActiveSession,
-      setExpandedSession: s.setExpandedSession,
-      addSession: s.addSession,
-      markWorktreeReady: s.markWorktreeReady,
       reorderWorkspaceSessionsByVisibleMove: s.reorderWorkspaceSessionsByVisibleMove,
-      updateSession: s.updateSession,
     }))
   );
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
-  const focusSession = useWorkbenchStore((s) => s.focusSession);
-  const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspace = useWorkspaceStore((s) =>
     s.workspaces.find((w) => w.id === activeWorkspaceId)
   );
-  const runner = sanitizeRunnerConfig(useSettingsStore((s) => s.settings.runner));
   const settings = useSettingsStore((s) => s.settings);
   const isGlass = isGlassTheme(settings.theme);
-  const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null);
+  const [sessionToRemove, setSessionToRemove] = useState<ClaudeSession | null>(null);
   const textShadow = isGlass ? "var(--ci-glass-text-shadow)" : "none";
 
   const accentColor = activeWorkspace ? getWorkspaceColor(activeWorkspace.color) : "var(--ci-accent)";
@@ -487,122 +465,20 @@ export function SessionList() {
   };
 
   const [showNewSessionForm, setShowNewSessionForm] = useState(false);
-
-  const handleNewSession = async (name: string) => {
-    setShowNewSessionForm(false);
-    if (!activeWorkspace) return;
-
-    let id: string;
-    if ("__TAURI_INTERNALS__" in window) {
-      try {
-        id = await invoke<string>("reserve_session_id", {
-          workspaces: workspaces.map((workspace) => ({
-            workspaceId: workspace.id,
-            workspacePath: workspace.path,
-          })),
-          existingSessionIds: sessions.map((session) => session.id),
-        });
-      } catch (e) {
-        console.warn("[ui-state] reserve session id failed:", e);
-        return;
-      }
-    } else {
-      const maxId = sessions
-        .map((session) => Number(session.id))
-        .filter((value) => !Number.isNaN(value))
-        .reduce((max, value) => Math.max(max, value), 0);
-      id = String(maxId + 1);
-    }
-
-    addSession(id, activeWorkspace.id, activeWorkspace.path, name || undefined, { ...runner });
-    setActiveSession(id);
-    setExpandedSession(id);
-    focusSession(id);
-
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("clear_deleted_items", {
-        sessionIds: [id],
-        workspaceIds: [],
-        sessionRefs: [{ sessionId: id, workspaceId: activeWorkspace.id }],
-        workspaceRefs: [],
-      }).catch((e) => {
-        console.warn("[ui-state] clear deleted session failed:", e);
-      });
-      await invoke("remember_session_workdir", {
-        sessionId: id,
-        workdir: activeWorkspace.path,
-      }).catch((e) => {
-        console.warn("[session-files] remember workdir failed:", e);
-      });
-    }
-
-    if ("__TAURI_INTERNALS__" in window) {
-      try {
-        const result = await invoke<{
-          worktree_path: string;
-          branch: string;
-          base_branch: string;
-        } | null>("setup_session_worktree", {
-          workdir: activeWorkspace.path,
-          sessionId: id,
-          name: name || null,
-        });
-
-        if (result) {
-          await invoke("remember_session_workdir", {
-            sessionId: id,
-            workdir: result.worktree_path,
-          }).catch((e) => {
-            console.warn("[session-files] remember worktree failed:", e);
-          });
-          useSessionStore.getState().updateSession(id, {
-            workdir: result.worktree_path,
-            worktreePath: result.worktree_path,
-            branchName: result.branch,
-            baseBranch: result.base_branch,
-          });
-        }
-      } catch (e) {
-        console.warn("[worktree] setup failed, fallback to workdir:", e);
-      }
-    }
-    markWorktreeReady(id);
-  };
-
-  const handleRemoveSession = async (session: ClaudeSession) => {
-    setPendingDeleteSessionId(null);
-
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("mark_deleted_items", {
-        sessionIds: [session.id],
-        workspaceIds: [],
-        sessionRefs: [{ sessionId: session.id, workspaceId: session.workspaceId }],
-        workspaceRefs: [],
-      }).catch((e) => {
-        console.warn("[ui-state] mark deleted session failed:", e);
-      });
-      await invoke("remove_session_workdir", {
-        sessionId: session.id,
-      }).catch((e) => {
-        console.warn("[session-files] remove workdir failed:", e);
-      });
-    }
-
-    removeSession(session.id);
-
-    const workspacePath = activeWorkspace?.path;
-    if (!("__TAURI_INTERNALS__" in window) || !workspacePath || !session.worktreePath || !session.branchName) {
-      return;
-    }
-
-    invoke("teardown_session_worktree", {
-      workdir: workspacePath,
-      worktreePath: session.worktreePath,
-      branch: session.branchName,
-    }).catch((e) => {
-      console.warn("[worktree] teardown failed:", e);
-    });
-  };
+  const missingFolderIds = useSessionStore((s) => s.missingFolderIds);
+  const sessionIdsKey = sessions.map((session) => session.id).join(",");
+  useEffect(() => {
+    const check = () => { void refreshMissingFolders(); };
+    check();
+    window.addEventListener("focus", check);
+    return () => window.removeEventListener("focus", check);
+  }, [sessionIdsKey]);
+  const newSessionRequested = useWorkbenchStore((s) => s.newSessionRequested);
+  useEffect(() => {
+    if (!newSessionRequested) return;
+    setShowNewSessionForm(true);
+    useWorkbenchStore.getState().clearNewSessionRequest();
+  }, [newSessionRequested]);
 
   if (!activeWorkspace) return null;
 
@@ -662,8 +538,9 @@ export function SessionList() {
           <AnimatePresence>
             {showNewSessionForm && (
               <NewSessionForm
-                onCreate={(name) => { void handleNewSession(name); }}
-                onCancel={() => setShowNewSessionForm(false)}
+                key={activeWorkspace.id}
+                workspace={activeWorkspace}
+                onClose={() => setShowNewSessionForm(false)}
               />
             )}
           </AnimatePresence>
@@ -681,34 +558,22 @@ export function SessionList() {
                       accentColor={accentColor}
                       isGlass={isGlass}
                       showExpandButton={false}
-                      isDeleteConfirming={pendingDeleteSessionId === session.id}
+                      folderMissing={missingFolderIds.includes(session.id)}
                       onClick={() => {
-                        setPendingDeleteSessionId(null);
                         showSessionSurface(session.id);
                       }}
-                      onCancelDelete={() => {
-                        setPendingDeleteSessionId(null);
-                      }}
                       onExpand={() => {
-                        setPendingDeleteSessionId(null);
                         showSessionSurface(session.id);
                       }}
                       onOpenExplore={() => {
-                        setPendingDeleteSessionId(null);
                         showExplorer(session.id);
                       }}
                       onRemove={() => {
-                        if (pendingDeleteSessionId === session.id) {
-                          void handleRemoveSession(session);
-                          return;
-                        }
-                        setPendingDeleteSessionId(session.id);
+                        setSessionToRemove(session);
                       }}
                       onRotateSuspend={() => {
-                        setPendingDeleteSessionId(null);
-                        updateSession(session.id, {
-                          status: session.status === "waiting" ? "suspended" : "waiting",
-                        });
+                        if (session.status === "suspended") showSessionSurface(session.id);
+                        else void suspendSession(session.id);
                       }}
                     />
                   </SortableSessionCard>
@@ -716,6 +581,14 @@ export function SessionList() {
               </AnimatePresence>
             </SortableContext>
           </DndContext>
+
+      {sessionToRemove && (
+        <RemoveSessionsDialog
+          workspace={activeWorkspace}
+          sessions={[sessionToRemove]}
+          onClose={() => setSessionToRemove(null)}
+        />
+      )}
 
       {wsSessions.length === 0 && (
         <div

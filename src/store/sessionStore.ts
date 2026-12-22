@@ -1,7 +1,9 @@
 import { create } from "zustand";
 import { useExplorerStore } from "./explorerStore";
+import { useScmStore } from "./scmStore";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { getI18n } from "../i18n";
+import { isSameFolder } from "../services/paths";
 import { mirroredPersistStorage } from "./persistStorage";
 import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
@@ -9,17 +11,30 @@ import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
 export type SessionStatus = "idle" | "running" | "waiting" | "suspended" | "done" | "error";
 
+/// 启动 CLI 时使用的权限模式。旧会话没有该字段，一律按 default 处理。
+export const PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypass"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+export function resolvePermissionMode(value: unknown): PermissionMode {
+  return PERMISSION_MODES.find((mode) => mode === value) ?? "default";
+}
+
+/// 等待的原因：CLI 需要用户批准或回答，或者当前回合已结束
+export type WaitingReason = "permission" | "done";
+
 export interface DiffFile {
   path: string;
-  type: "added" | "modified" | "deleted";
+  type: "added" | "modified" | "deleted" | "renamed";
   additions: number;
   deletions: number;
   binary?: boolean;
-  note?: string;
+  oldPath?: string;
   hunks: DiffHunk[];
 }
 
 export interface DiffHunk {
+  /// 后端给出的内容指纹；缺失表示该 hunk 未完整显示，不能对其执行操作
+  id?: string;
   header: string;
   lines: DiffLine[];
 }
@@ -29,7 +44,12 @@ export interface DiffLine {
   content: string;
   oldLineNo?: number;
   newLineNo?: number;
+  noNewline?: boolean;
 }
+
+/// "worktree": own worktree created by Code Bar. "existing": a worktree the user already had.
+/// "shared": works directly in the repo folder.
+export type SessionIsolation = "worktree" | "existing" | "shared";
 
 export interface ClaudeSession {
   id: string;
@@ -39,44 +59,56 @@ export interface ClaudeSession {
   workspaceId: string;   // 归属的 Workspace ID
   workdir: string;       // 冗余存储，方便直接传给 PTY
   status: SessionStatus;
+  waitingReason?: WaitingReason; // 仅在 status 为 waiting 时有意义，不持久化
   currentTask: string;
+  /// What the session was opened for. Later prompts and errors only change currentTask.
+  firstTask?: string;
   createdAt: number;
   diffFiles: DiffFile[];
-  output: string[];
   runner: RunnerConfig;
+  permissionMode?: PermissionMode;
   pid?: number;
   branchName?: string;     // AI 在本 session 中使用的 git 分支名（如 ci/1a2b3c/session-3）
   baseBranch?: string;     // 任务开始时的基础分支（如 main/master）
   worktreePath?: string;   // git worktree 路径
+  repoPath?: string;       // 所属仓库路径；缺省时为 workspace 路径
+  isolation?: SessionIsolation;
+  /// 只有 Code Bar 创建的 worktree / 分支才允许随 session 一起删除
+  ownsWorktree?: boolean;
+  ownsBranch?: boolean;
   providerSessionId?: string; // 绑定的 provider 原生会话 ID（用于 codex/claude resume）
 }
+
+export type NewSession = Pick<
+  ClaudeSession,
+  "id" | "workspaceId" | "workdir" | "runner" | "branchName" | "baseBranch" | "worktreePath" | "repoPath" | "isolation" | "ownsWorktree" | "ownsBranch"
+> & { name?: string };
 
 interface SessionStore {
   sessions: ClaudeSession[];
   activeSessionId: string | null;
   expandedSessionId: string | null;
   sessionOrderByWorkspace: Record<string, string[]>;
-  splitDetailItemId: string;
-  splitCardItemIdsBySlot: Record<string, string>;
 
-  // worktreeReady：记录 worktree 是否已就绪（创建完成或确认不是 git 仓库）
-  // 不持久化，每次应用启动重置；持久化的 session 重新打开时从 worktreePath 推断
+  // 工作目录已就绪的 session。worktree 在加入列表之前就已创建完成，
+  // 所以列表里的每个 session 都在其中。不持久化。
   worktreeReadyIds: Set<string>;
+  // 工作目录已不存在的 session。不持久化，由 SessionList 定期检查。
+  missingFolderIds: string[];
+  // 每次请求“重新启动并恢复”时加一。SessionPanel 以它为 key 的一部分，
+  // 重新挂载后会按已绑定的对话恢复。不持久化。
+  restartCounts: Record<string, number>;
 
-  addSession: (id: string, workspaceId: string, workdir: string, name: string | undefined, runner: RunnerConfig) => string;
+  addSession: (session: NewSession) => string;
   removeSession: (id: string) => void;
   setActiveSession: (id: string | null) => void;
   updateSession: (id: string, patch: Partial<ClaudeSession>) => void;
-  appendOutput: (id: string, line: string) => void;
-  clearOutput: (id: string) => void;
-  setDiffFiles: (id: string, files: DiffFile[]) => void;
   setExpandedSession: (id: string | null) => void;
-  removeSessionsByWorkspace: (workspaceId: string) => void;
-  markWorktreeReady: (id: string) => void;
+  setMissingFolderIds: (ids: string[]) => void;
+  requestRestart: (id: string) => void;
   mergeRecoveredSessions: (sessions: ClaudeSession[]) => void;
   reorderWorkspaceSessions: (workspaceId: string, orderedSessionIds: string[]) => void;
   reorderWorkspaceSessionsByVisibleMove: (workspaceId: string, activeId: string, overId: string) => void;
-  swapSplitDetailWithCard: (slotId: string) => void;
 }
 
 // ── 工厂函数 ─────────────────────────────────────────────────
@@ -127,10 +159,30 @@ function isSameLogicalSession(existing: ClaudeSession, incoming: ClaudeSession):
   const existingBranchName = normalizeSessionIdentityValue(existing.branchName);
   const incomingBranchName = normalizeSessionIdentityValue(incoming.branchName);
   if (existingBranchName && incomingBranchName) {
-    return existing.workspaceId === incoming.workspaceId && existingBranchName === incomingBranchName;
+    // Two repositories of a project can have a branch of the same name.
+    const sameRepo = !existing.repoPath || !incoming.repoPath || isSameFolder(existing.repoPath, incoming.repoPath);
+    return existing.workspaceId === incoming.workspaceId && sameRepo && existingBranchName === incomingBranchName;
   }
 
   return existing.workspaceId === incoming.workspaceId && existing.createdAt === incoming.createdAt;
+}
+
+/// 旧版本保存的 session 没有隔离方式和归属信息，只能从路径与分支名推断。
+/// 只认 Code Bar 自己的目录和分支命名；拿不准时一律视为不归它所有，避免误删。
+function withIsolation(session: ClaudeSession): ClaudeSession {
+  if (session.isolation) return session;
+
+  const segments = (session.worktreePath ?? "").split(/[\\/]/).filter(Boolean);
+  if (segments.length === 0) {
+    return { ...session, isolation: "shared", ownsWorktree: false, ownsBranch: false };
+  }
+  const folder = segments[segments.length - 1];
+  const ownsWorktree = segments
+    .slice(0, -1)
+    .some((segment) => /^\.?code-bar-worktrees(-dev)?$/i.test(segment));
+  const branch = /^ci\/(?:[0-9a-f]{6}\/)?(.+)$/.exec(session.branchName ?? "")?.[1];
+  const ownsBranch = ownsWorktree && (branch === folder || branch === `session-${folder}`);
+  return { ...session, isolation: ownsWorktree ? "worktree" : "existing", ownsWorktree, ownsBranch };
 }
 
 function buildWorkspaceManualOrder(
@@ -174,6 +226,13 @@ export function orderWorkspaceSessions(
   });
 }
 
+/// A submitted prompt sets the task and the running status together; an error does not.
+function firstTaskAfter(session: ClaudeSession, patch: Partial<ClaudeSession>): string | undefined {
+  if (session.firstTask || !patch.currentTask || patch.status !== "running") return session.firstTask;
+  // Sessions saved before this field existed still have an earlier task here.
+  return session.currentTask && session.status !== "error" ? session.currentTask : patch.currentTask;
+}
+
 function resolveRunnerField(current: string | undefined, fallback: string | undefined): string | undefined {
   return current && current.trim() ? current : fallback;
 }
@@ -201,7 +260,6 @@ function makeSession(
     currentTask: "",
     createdAt: Date.now(),
     diffFiles: [],
-    output: [],
     ...overrides,
     // 显式传入 name 即视为用户自定义，之后自动命名不再覆盖
     nameIsCustom: overrides.nameIsCustom ?? overrides.name !== undefined,
@@ -218,21 +276,17 @@ export const useSessionStore = create<SessionStore>()(
       activeSessionId: null,
       expandedSessionId: null,
       sessionOrderByWorkspace: {},
-      splitDetailItemId: "session-detail",
-      splitCardItemIdsBySlot: {},
       worktreeReadyIds: new Set<string>(),
+      missingFolderIds: [],
+      restartCounts: {},
 
-      addSession: (id, workspaceId, workdir, name, runner) => {
-        const s = makeSession({
-          id,
-          workspaceId,
-          workdir,
-          ...(name ? { name } : {}),
-          runner: { ...runner },
-        });
+      addSession: ({ name, ...session }) => {
+        const { workspaceId } = session;
+        const s = makeSession({ ...session, ...(name ? { name } : {}) });
         set((state) => ({
           sessions: [...state.sessions, s],
           activeSessionId: s.id,
+          worktreeReadyIds: new Set(state.worktreeReadyIds).add(s.id),
           sessionOrderByWorkspace: {
             ...state.sessionOrderByWorkspace,
             [workspaceId]: [...(state.sessionOrderByWorkspace[workspaceId] ?? []), s.id],
@@ -245,6 +299,7 @@ export const useSessionStore = create<SessionStore>()(
         // 同时回收该 session 的 explorer 缓存（目录项 + 节点图），
         // 否则它们会一直留在内存里直到进程退出。
         useExplorerStore.getState().removeSessionData(id);
+        useScmStore.getState().removeSessionData(id);
         set((state) => {
           const sessions = state.sessions.filter((s) => s.id !== id);
           const activeSessionId =
@@ -263,21 +318,12 @@ export const useSessionStore = create<SessionStore>()(
               ids.filter((sid) => sid !== id),
             ])
           );
-          const removedItemId = `session-${id}`;
-          const splitDetailItemId = state.splitDetailItemId === removedItemId
-            ? "session-detail"
-            : state.splitDetailItemId;
-          const splitCardItemIdsBySlot = Object.fromEntries(
-            Object.entries(state.splitCardItemIdsBySlot).filter(([, itemId]) => itemId !== removedItemId)
-          );
           return {
             sessions,
             activeSessionId,
             expandedSessionId,
             worktreeReadyIds,
             sessionOrderByWorkspace,
-            splitDetailItemId,
-            splitCardItemIdsBySlot,
           };
         });
       },
@@ -291,77 +337,24 @@ export const useSessionStore = create<SessionStore>()(
       updateSession: (id, patch) =>
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, ...patch } : s
-          ),
-        })),
-
-      appendOutput: (id, line) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
             s.id === id
-              ? { ...s, output: [...s.output.slice(-299), line] }
+              // 状态变化时旧的等待原因随之失效
+              ? { ...s, ...(patch.status ? { waitingReason: undefined } : {}), ...patch, firstTask: firstTaskAfter(s, patch) }
               : s
           ),
         })),
 
-      clearOutput: (id) =>
+      requestRestart: (id) =>
         set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, output: [] } : s
-          ),
+          restartCounts: { ...state.restartCounts, [id]: (state.restartCounts[id] ?? 0) + 1 },
         })),
 
-      setDiffFiles: (id, files) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, diffFiles: files } : s
-          ),
-        })),
-
-      removeSessionsByWorkspace: (workspaceId) =>
-        set((state) => {
-          const sessions = state.sessions.filter((s) => s.workspaceId !== workspaceId);
-          const activeSessionId =
-            state.sessions.find((s) => s.id === state.activeSessionId)?.workspaceId === workspaceId
-              ? (sessions[0]?.id ?? null)
-              : state.activeSessionId;
-          const expandedSessionId =
-            state.sessions.find((s) => s.id === state.expandedSessionId)?.workspaceId === workspaceId
-              ? null
-              : state.expandedSessionId;
-          const removedIds = state.sessions
-            .filter((s) => s.workspaceId === workspaceId)
-            .map((s) => s.id);
-          // 回收这些 session 的 explorer 缓存，避免随 workspace 删除而泄漏
-          const explorer = useExplorerStore.getState();
-          removedIds.forEach((id) => explorer.removeSessionData(id));
-          const removedItemIds = new Set(removedIds.map((id) => `session-${id}`));
-          const worktreeReadyIds = new Set(state.worktreeReadyIds);
-          removedIds.forEach((id) => worktreeReadyIds.delete(id));
-          const { [workspaceId]: _, ...restOrder } = state.sessionOrderByWorkspace;
-          const splitDetailItemId = removedItemIds.has(state.splitDetailItemId)
-            ? "session-detail"
-            : state.splitDetailItemId;
-          const splitCardItemIdsBySlot = Object.fromEntries(
-            Object.entries(state.splitCardItemIdsBySlot).filter(([, itemId]) => !removedItemIds.has(itemId))
-          );
-          return {
-            sessions,
-            activeSessionId,
-            expandedSessionId,
-            worktreeReadyIds,
-            sessionOrderByWorkspace: restOrder,
-            splitDetailItemId,
-            splitCardItemIdsBySlot,
-          };
-        }),
-
-      markWorktreeReady: (id) =>
-        set((state) => {
-          const worktreeReadyIds = new Set(state.worktreeReadyIds);
-          worktreeReadyIds.add(id);
-          return { worktreeReadyIds };
-        }),
+      setMissingFolderIds: (ids) =>
+        set((state) => (
+          ids.length === state.missingFolderIds.length && ids.every((id, i) => id === state.missingFolderIds[i])
+            ? {}
+            : { missingFolderIds: ids }
+        )),
 
       mergeRecoveredSessions: (recoveredSessions) =>
         set((state) => {
@@ -375,12 +368,16 @@ export const useSessionStore = create<SessionStore>()(
           let firstRecoveredSessionId: string | null = null;
 
           for (const recovered of recoveredSessions) {
-            const hydratedRecovered: ClaudeSession = {
+            const hydratedRecovered = withIsolation({
               ...recovered,
+              // Rust 的 None 会变成 null，这里统一成 undefined
+              worktreePath: recovered.worktreePath ?? undefined,
+              branchName: recovered.branchName ?? undefined,
+              baseBranch: recovered.baseBranch ?? undefined,
+              repoPath: recovered.repoPath ?? undefined,
               runner: hydrateRunnerConfig(recovered.runner),
               diffFiles: [...recovered.diffFiles],
-              output: [...recovered.output],
-            };
+            });
             firstRecoveredSessionId ??= hydratedRecovered.id;
 
             const existingIndex = sessions.findIndex((session) => session.id === hydratedRecovered.id);
@@ -404,7 +401,6 @@ export const useSessionStore = create<SessionStore>()(
                 ...hydratedRecovered,
                 runner: hydrateRunnerConfig(hydratedRecovered.runner),
                 diffFiles: [...hydratedRecovered.diffFiles],
-                output: [...hydratedRecovered.output],
               };
               merged = true;
             } else {
@@ -412,9 +408,7 @@ export const useSessionStore = create<SessionStore>()(
               added = true;
             }
 
-            if (hydratedRecovered.worktreePath) {
-              worktreeReadyIds.add(hydratedRecovered.id);
-            }
+            worktreeReadyIds.add(hydratedRecovered.id);
 
             const workspaceId = hydratedRecovered.workspaceId;
             const nextOrder = [...(sessionOrderByWorkspace[workspaceId] ?? []), hydratedRecovered.id];
@@ -505,20 +499,6 @@ export const useSessionStore = create<SessionStore>()(
             },
           };
         }),
-
-      swapSplitDetailWithCard: (slotId) =>
-        set((state) => {
-          const cardItemId = state.splitCardItemIdsBySlot[slotId] ?? slotId;
-          const detailItemId = state.splitDetailItemId;
-          if (cardItemId === detailItemId) return {};
-          return {
-            splitDetailItemId: cardItemId,
-            splitCardItemIdsBySlot: {
-              ...state.splitCardItemIdsBySlot,
-              [slotId]: detailItemId,
-            },
-          };
-        }),
     }),
     {
       name: "code-bar-sessions",
@@ -529,17 +509,14 @@ export const useSessionStore = create<SessionStore>()(
           ...s,
           // running/waiting 状态在重启后 PTY 已不存在，重置为 idle
           status: (s.status === "running" || s.status === "waiting") ? "idle" : s.status,
+          waitingReason: undefined,
           // diffFiles 不持久化（避免大 diff payload 写入 localStorage / WAL）
           diffFiles: [],
-          // output 不持久化（节省空间，PTY 重启后输出会重新产生）
-          output: [],
           pid: undefined,
         })),
         activeSessionId: state.activeSessionId,
         sessionOrderByWorkspace: state.sessionOrderByWorkspace,
       }),
-      // 恢复时：将已有 worktreePath 的 session 标记为 worktreeReady
-      // 这些 session 的 worktree 可能已存在（或被孤儿清理），但不再新建——直接用持久化路径
       onRehydrateStorage: () => (state) => {
         if (!state) return;
         const sessionIdCounts = new Map<string, number>();
@@ -555,12 +532,8 @@ export const useSessionStore = create<SessionStore>()(
           });
         }
 
-        // 有 worktreePath 的持久化 session：worktree 已在文件系统中（由启动时的清理机制保证有效性）
-        // 直接标记为 ready，不重新创建
-        const readyIds = new Set<string>(
-          state.sessions.filter((s) => s.worktreePath).map((s) => s.id)
-        );
-        state.worktreeReadyIds = readyIds;
+        state.sessions = state.sessions.map(withIsolation);
+        state.worktreeReadyIds = new Set(state.sessions.map((s) => s.id));
 
         // 修复每个 workspace 的 session顺序：补齐遗漏、去掉无效项
         const byWorkspace = state.sessions.reduce<Record<string, string[]>>((acc, s) => {

@@ -64,7 +64,7 @@ Code Bar gives each task its own session and git worktree so you can run paralle
 
 ## How it works
 
-1. Add one or more workspaces.
+1. Add one or more projects.
 2. Create a session and choose Claude Code or Codex.
 3. Code Bar creates an isolated git worktree for that session when the repo supports it.
 4. Launch the runner, watch terminal output, and review files and diffs without leaving the app.
@@ -84,7 +84,7 @@ Code Bar currently supports these runners:
 
 If the CLI is missing, Code Bar can open a one-click install terminal for the selected runner.
 
-### Step 3: Add a workspace and start a session
+### Step 3: Add a project and start a session
 
 Open a repo, create a session, and let Code Bar keep that task isolated in its own worktree.
 
@@ -123,8 +123,8 @@ Open a repo, create a session, and let Code Bar keep that task isolated in its o
 
 - Themes: light, dark, glass, and system
 - Locale switching: system, English, Simplified Chinese, Arabic
-- Configurable right-side widgets for terminal and usage panels
-- Split editor groups and draggable widget layout
+- Side panel with per-session terminals and usage
+- Split editor groups and a resizable side panel
 
 ### Usage widgets
 
@@ -143,7 +143,7 @@ Open a repo, create a session, and let Code Bar keep that task isolated in its o
 ## Platforms
 
 - **macOS**: regular app activation, menu bar integration, native notifications, and Unix-socket-based hook flow
-- **Windows**: tray-style behavior, PowerShell/notify compatibility for Codex integrations, and `.cmd` / `.bat` PTY handling
+- **Windows**: regular taskbar window with an optional tray mode, PowerShell/notify compatibility for Codex integrations, and `.cmd` / `.bat` PTY handling
 
 ## Build from Source
 

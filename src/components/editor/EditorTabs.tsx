@@ -131,6 +131,9 @@ function SortableEditorTab({
           setActiveTab(group.id, tabId);
         }}
         onDoubleClick={() => pinTab(tabId)}
+        onAuxClick={(event) => {
+          if (event.button === 1) void closeTab(tabId);
+        }}
         style={{
           flex: 1,
           minWidth: 0,
@@ -161,7 +164,7 @@ function SortableEditorTab({
           }}
           onClick={(event) => {
             event.stopPropagation();
-            closeTab(tabId);
+            void closeTab(tabId);
           }}
           style={{
             background: "none",

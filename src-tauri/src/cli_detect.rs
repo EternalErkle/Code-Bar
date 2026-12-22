@@ -1,14 +1,12 @@
 use std::{
     collections::HashMap,
+    process::{Command, Stdio},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 #[cfg(windows)]
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::path::{Path, PathBuf};
 
 use crate::util::background_command;
 
@@ -65,7 +63,8 @@ pub fn resolve_command_path(command: &str) -> String {
             let p = static_venv_scan(command)?;
             eprintln!("[resolve] static-scan: {command} -> {p}");
             Some(p)
-        });
+        })
+        .map(normalize_windows_command_path);
 
     // 写入缓存（None 也写入，但带 MISS_TTL 过期，避免永久把已安装的 CLI 判成缺失）
     {
@@ -79,7 +78,7 @@ pub fn resolve_command_path(command: &str) -> String {
         );
     }
 
-    normalize_windows_command_path(result.unwrap_or_else(|| command.to_string()))
+    result.unwrap_or_else(|| normalize_windows_command_path(command.to_string()))
 }
 
 fn is_direct_command_path(command: &str) -> bool {
@@ -173,30 +172,50 @@ fn scan_path_env(command: &str) -> Option<String> {
     None
 }
 
-#[cfg(windows)]
-fn shell_which(command: &str) -> Option<String> {
-    let script = format!(
-        "(Get-Command {command} -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)"
-    );
-    let out = background_command("powershell.exe")
-        .args(["-NoProfile", "-Command", &script])
+/// 探测子进程的最长等待时间
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs a probe and returns its stdout. A probe that exceeds `timeout` is killed.
+fn probe_stdout(command: &mut Command, timeout: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if resolved.is_empty() || !Path::new(&resolved).exists() {
-        None
-    } else {
-        Some(resolved)
+
+    let deadline = Instant::now() + timeout;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("[resolve] probe timed out: {:?}", command.get_program());
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    let output = child.wait_with_output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn shell_which(command: &str) -> Option<String> {
+    // The name goes through the environment, so it is never parsed as script.
+    let script = "Get-Command -Name $env:CODE_BAR_PROBE -ErrorAction SilentlyContinue \
+        | Select-Object -First 1 -ExpandProperty Source";
+    let stdout = probe_stdout(
+        background_command("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("CODE_BAR_PROBE", command),
+        PROBE_TIMEOUT,
+    )?;
+    let resolved = stdout.trim();
+    (!resolved.is_empty() && Path::new(resolved).exists()).then(|| resolved.to_string())
 }
 
 /// 通过用户 shell source 完整配置文件后执行 which（3s 超时）
 #[cfg(not(windows))]
 fn shell_which(command: &str) -> Option<String> {
-    use std::time::Duration;
-
     let script = format!(
         r#"export TERM=dumb
 [ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv" 2>/dev/null
@@ -221,48 +240,19 @@ which {command} 2>/dev/null | head -1"#
         if !std::path::Path::new(shell.as_str()).exists() {
             continue;
         }
-        let mut child = match background_command(shell)
-            .args(["-c", &script])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .stdin(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Some(stdout) = probe_stdout(
+            background_command(shell).args(["-c", &script]),
+            PROBE_TIMEOUT,
+        ) else {
+            continue;
         };
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let mut timed_out = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        eprintln!("[resolve] shell-which timeout for {command} via {shell}");
-                        timed_out = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(_) => break,
-            }
-        }
-
-        if !timed_out {
-            if let Ok(out) = child.wait_with_output() {
-                let line = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .find(|l| !l.trim().is_empty() && l.contains('/'))
-                    .map(|l| l.trim().to_string());
-                if let Some(p) = line {
-                    if std::path::Path::new(&p).exists() {
-                        return Some(p);
-                    }
-                }
-            }
+        let found = stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| line.contains('/'))
+            .filter(|path| std::path::Path::new(path).exists());
+        if let Some(path) = found {
+            return Some(path.to_string());
         }
     }
     None
@@ -367,3 +357,27 @@ pub async fn check_cli(command: String) -> bool {
     std::path::Path::new(&resolved).exists()
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hanging_probe_is_killed() {
+        let started = Instant::now();
+        let result = probe_stdout(
+            background_command("ping.exe").args(["-n", "30", "127.0.0.1"]),
+            Duration::from_millis(300),
+        );
+        assert_eq!(result, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn probe_output_is_returned() {
+        let result = probe_stdout(
+            background_command("cmd.exe").args(["/d", "/c", "echo found"]),
+            Duration::from_secs(10),
+        );
+        assert_eq!(result.as_deref().map(str::trim), Some("found"));
+    }
+}

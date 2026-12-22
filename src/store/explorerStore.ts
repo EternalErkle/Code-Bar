@@ -1,910 +1,269 @@
 import { create } from "zustand";
+import { renamedPath } from "./editorStore";
 
 export interface ExplorerEntry {
   name: string;
   path: string;
   kind: "file" | "dir";
+  ignored?: boolean;
 }
 
-export interface ExplorerNode {
-  id: string;
-  path: string;
-  parentPath: string | null;
-  name: string;
-  kind: "file" | "dir";
-}
-
-export interface ExplorerRenamePair {
-  oldPath: string;
-  newPath: string;
+export interface ExplorerDirectory {
+  /// null 表示从未成功加载
+  entries: ExplorerEntry[] | null;
+  loading: boolean;
+  error: string | null;
+  truncated: boolean;
 }
 
 export interface ExplorerWatcherEvent {
   eventType: "create" | "delete" | "rename" | "change" | "git" | "batch";
   paths: string[];
   pathKinds?: Record<string, ExplorerEntry["kind"]>;
-  renamePairs?: ExplorerRenamePair[];
+  renamePairs?: Array<{ oldPath: string; newPath: string }>;
 }
 
-export type ExplorerVisibleRow = {
-  type: "file";
-  id: string;
-  key: string;
-  index: number;
-  name: string;
-  path: string;
-  parentPath: string | null;
-  depth: number;
-  entry: ExplorerEntry;
-} | {
-  type: "dir";
-  id: string;
-  key: string;
-  index: number;
-  name: string;
-  path: string;
-  parentPath: string | null;
-  depth: number;
-  loading: boolean;
-  error: string | null;
-};
+export type ExplorerRow =
+  | {
+      type: "entry";
+      key: string;
+      entry: ExplorerEntry;
+      depth: number;
+      parentPath: string;
+      ignored: boolean;
+      loading: boolean;
+    }
+  | { type: "message"; key: string; depth: number; message: "error" | "truncated"; detail: string };
 
-export interface ExplorerViewModel {
-  expandedDirs: string[];
-  selectedPath: string | null;
-  selectedRevealMode: ExplorerNodeState["selectModeBySession"][string];
-  rootLoading: boolean;
-  rootError: string | null;
-  hasRootSnapshot: boolean;
-  rowCount: number;
-  rowIndexByPath: Record<string, number>;
-  pathByRowIndex: string[];
-  visiblePathSet: Set<string>;
-  visibleRows: ExplorerVisibleRow[];
-}
+export type ExplorerRevealMode = false | true | "force" | "focusNoScroll";
 
-export interface ExplorerNodeState {
+interface ExplorerStore {
+  /// 只保存当前显示的 session 的目录；切走时由 releaseDirectories 释放
+  directoriesBySession: Record<string, Record<string, ExplorerDirectory>>;
   expandedDirsBySession: Record<string, string[]>;
   selectedPathBySession: Record<string, string | null>;
-  selectModeBySession: Record<string, ExplorerWatcherEvent["eventType"] | false | true | "force" | "focusNoScroll">;
-}
+  /// 一次性的滚动请求。每次请求都是新对象，消费方据此判断是否已处理过。
+  revealBySession: Record<string, { path: string; force: boolean } | undefined>;
+  showIgnored: boolean;
 
-export interface ExplorerDirectoryCache {
-  childrenBySessionPath: Record<string, ExplorerEntry[]>;
-  loadingBySessionPath: Record<string, boolean>;
-  errorBySessionPath: Record<string, string | null>;
-}
-
-export interface ExplorerNodeGraph {
-  nodesBySessionPath: Record<string, ExplorerNode>;
-  childPathsBySessionDir: Record<string, string[]>;
-}
-
-interface ExplorerStore extends ExplorerNodeState, ExplorerDirectoryCache, ExplorerNodeGraph {
-  touchedPathsBySession: Record<string, string[]>;
-
+  setShowIgnored: (showIgnored: boolean) => void;
   setExpandedDirs: (sessionId: string, dirs: string[]) => void;
   toggleDir: (sessionId: string, dir: string) => void;
-  setSelectedPath: (sessionId: string, path: string | null, reveal?: false | true | "force" | "focusNoScroll") => void;
-  setDirectoryLoading: (sessionId: string, dir: string, loading: boolean) => void;
-  setDirectoryEntries: (sessionId: string, dir: string, entries: ExplorerEntry[]) => void;
-  setDirectoryError: (sessionId: string, dir: string, error: string | null) => void;
-  invalidateSessionDirectories: (sessionId: string, dirs?: string[]) => void;
-  markTouchedPaths: (sessionId: string, paths: string[]) => void;
-  clearTouchedPaths: (sessionId: string) => void;
-  applyWatcherEvent: (sessionId: string, event: ExplorerWatcherEvent) => boolean;
-  /// 丢弃某个 session 的全部缓存。
-  /// 这些表按 session 累积目录项与节点图，之前从不回收，
-  /// 于是内存随着开过的 session 数量单调增长。
+  setSelectedPath: (sessionId: string, path: string | null, reveal?: ExplorerRevealMode) => void;
+  setDirectoryLoading: (sessionId: string, dir: string) => void;
+  setDirectoryEntries: (sessionId: string, dir: string, entries: ExplorerEntry[], truncated: boolean) => void;
+  setDirectoryError: (sessionId: string, dir: string, error: string) => void;
+  /// 目录已不存在：连同其下的缓存与展开状态一起移除
+  forgetPath: (sessionId: string, path: string) => void;
+  renamePath: (sessionId: string, oldPath: string, newPath: string) => void;
+  /// 让受影响但当前不可见的目录缓存失效，下次展开时重新读取。
+  /// 可见目录由调用方重新加载。
+  applyWatcherEvent: (sessionId: string, event: ExplorerWatcherEvent) => void;
+  releaseDirectories: (sessionId: string) => void;
   removeSessionData: (sessionId: string) => void;
 }
 
-function dirKey(sessionId: string, dir: string) {
-  return `${sessionId}:${dir}`;
+/// 每个 session 缓存的目录数上限；只淘汰已折叠的目录
+const MAX_CACHED_DIRECTORIES = 300;
+const SHOW_IGNORED_KEY = "code-bar-explorer-show-ignored";
+const EMPTY_DIRS: string[] = [];
+const EMPTY_DIRECTORY: ExplorerDirectory = { entries: null, loading: false, error: null, truncated: false };
+
+export function parentPathOf(path: string) {
+  const index = path.lastIndexOf("/");
+  return index === -1 ? "" : path.slice(0, index);
 }
 
-function matchesSessionDir(key: string, sessionId: string, dirs: string[]) {
-  if (!key.startsWith(`${sessionId}:`)) return false;
-  if (dirs.length === 0) return true;
-  const path = key.slice(sessionId.length + 1);
-  return dirs.includes(path);
+export function joinPath(dir: string, name: string) {
+  return dir ? `${dir}/${name}` : name;
 }
 
-function normalizePath(path: string) {
-  return path.trim().replace(/^\/+|\/+$/g, "");
+function isSameOrInside(path: string, dir: string) {
+  return path === dir || path.startsWith(`${dir}/`);
 }
 
-function parentDirForPath(path: string) {
-  return normalizePath(path.split("/").slice(0, -1).join("/"));
-}
-
-function baseName(path: string) {
-  const normalized = normalizePath(path);
-  const parts = normalized.split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? normalized;
-}
-
-function sortEntries(entries: ExplorerEntry[]) {
-  return [...entries].sort((a, b) => {
-    if (a.kind !== b.kind) {
-      return a.kind === "dir" ? -1 : 1;
-    }
-    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+/// 根目录，以及所有祖先都展开着的目录
+export function visibleDirectories(expandedDirs: string[]) {
+  const expanded = new Set(expandedDirs);
+  const visible = new Set([""]);
+  expandedDirs.forEach((dir) => {
+    let parent = parentPathOf(dir);
+    while (parent && expanded.has(parent)) parent = parentPathOf(parent);
+    if (!parent) visible.add(dir);
   });
+  return visible;
 }
 
-function buildEntry(path: string, kind: ExplorerEntry["kind"]): ExplorerEntry {
-  const normalized = normalizePath(path);
-  return {
-    name: baseName(normalized),
-    path: normalized,
-    kind,
-  };
-}
-
-function replacePathPrefix(path: string, oldPath: string, newPath: string) {
-  const normalizedPath = normalizePath(path);
-  const normalizedOldPath = normalizePath(oldPath);
-  const normalizedNewPath = normalizePath(newPath);
-  if (normalizedPath === normalizedOldPath) {
-    return normalizedNewPath;
-  }
-  if (normalizedPath.startsWith(`${normalizedOldPath}/`)) {
-    return `${normalizedNewPath}${normalizedPath.slice(normalizedOldPath.length)}`;
-  }
-  return normalizedPath;
-}
-
-function buildNodeGraph(cache: ExplorerDirectoryCache, sessionId: string): ExplorerNodeGraph {
-  const nodesBySessionPath: Record<string, ExplorerNode> = {};
-  const childPathsBySessionDir: Record<string, string[]> = {};
-
-  Object.entries(cache.childrenBySessionPath).forEach(([key, entries]) => {
-    if (!key.startsWith(`${sessionId}:`)) return;
-    const dir = key.slice(sessionId.length + 1);
-    childPathsBySessionDir[key] = entries.map((entry) => entry.path);
-    entries.forEach((entry) => {
-      nodesBySessionPath[dirKey(sessionId, entry.path)] = {
-        id: `${sessionId}:${entry.path}`,
-        path: entry.path,
-        parentPath: dir || null,
-        name: entry.name,
-        kind: entry.kind,
-      };
-    });
-  });
-
-  return { nodesBySessionPath, childPathsBySessionDir };
-}
-
-/// 单个目录加载完成后的增量补丁：只重建这一层的子节点，
-/// 避免为 session 下已缓存的每个目录重新遍历一遍（展开 N 个目录时为 O(N²)）。
-function patchSessionGraphDirectory(
-  state: ExplorerNodeGraph,
-  sessionId: string,
-  dir: string,
-  entries: ExplorerEntry[],
-): ExplorerNodeGraph {
-  const key = dirKey(sessionId, dir);
-  const nextChildPaths = entries.map((entry) => entry.path);
-  const nextChildPathSet = new Set(nextChildPaths);
-  const nodesBySessionPath = { ...state.nodesBySessionPath };
-
-  (state.childPathsBySessionDir[key] ?? EMPTY_DIRS).forEach((childPath) => {
-    if (nextChildPathSet.has(childPath)) return;
-    delete nodesBySessionPath[dirKey(sessionId, childPath)];
-  });
-
-  entries.forEach((entry) => {
-    nodesBySessionPath[dirKey(sessionId, entry.path)] = {
-      id: `${sessionId}:${entry.path}`,
-      path: entry.path,
-      parentPath: dir || null,
-      name: entry.name,
-      kind: entry.kind,
-    };
-  });
-
-  return {
-    nodesBySessionPath,
-    childPathsBySessionDir: {
-      ...state.childPathsBySessionDir,
-      [key]: nextChildPaths,
-    },
-  };
-}
-
-/// 目录缓存失效后的增量补丁：丢掉被移除目录自身的子列表和它们直接子节点，
-/// 等价于全量重建但不需要遍历 session 下所有条目。
-function removeSessionGraphDirectories(
-  state: ExplorerNodeGraph,
-  sessionId: string,
-  dirs: string[],
-): ExplorerNodeGraph {
-  const nodesBySessionPath = { ...state.nodesBySessionPath };
-  const childPathsBySessionDir = { ...state.childPathsBySessionDir };
-
-  Object.entries(state.childPathsBySessionDir).forEach(([key, childPaths]) => {
-    if (!matchesSessionDir(key, sessionId, dirs)) return;
-    childPaths.forEach((childPath) => {
-      delete nodesBySessionPath[dirKey(sessionId, childPath)];
-    });
-    delete childPathsBySessionDir[key];
-  });
-
-  return { nodesBySessionPath, childPathsBySessionDir };
-}
-
-function replaceSessionGraph(
-  state: ExplorerStore,
-  sessionId: string,
-  nextGraph: ExplorerNodeGraph,
-) {
-  return {
-    nodesBySessionPath: Object.fromEntries([
-      ...Object.entries(state.nodesBySessionPath).filter(([key]) => !key.startsWith(`${sessionId}:`)),
-      ...Object.entries(nextGraph.nodesBySessionPath),
-    ]),
-    childPathsBySessionDir: Object.fromEntries([
-      ...Object.entries(state.childPathsBySessionDir).filter(([key]) => !key.startsWith(`${sessionId}:`)),
-      ...Object.entries(nextGraph.childPathsBySessionDir),
-    ]),
-  };
-}
-
-function patchSessionGraphCreate(
-  state: ExplorerStore,
-  sessionId: string,
-  path: string,
-  kind: ExplorerEntry["kind"],
-) {
-  const parentDir = parentDirForPath(path);
-  const normalizedPath = normalizePath(path);
-  return {
-    nodesBySessionPath: {
-      ...state.nodesBySessionPath,
-      [dirKey(sessionId, normalizedPath)]: {
-        id: `${sessionId}:${normalizedPath}`,
-        path: normalizedPath,
-        parentPath: parentDir || null,
-        name: baseName(normalizedPath),
-        kind,
-      },
-    },
-    childPathsBySessionDir: {
-      ...state.childPathsBySessionDir,
-      [dirKey(sessionId, parentDir)]: (state.childPathsBySessionDir[dirKey(sessionId, parentDir)] ?? EMPTY_DIRS).includes(normalizedPath)
-        ? state.childPathsBySessionDir[dirKey(sessionId, parentDir)] ?? EMPTY_DIRS
-        : [...(state.childPathsBySessionDir[dirKey(sessionId, parentDir)] ?? EMPTY_DIRS), normalizedPath],
-    },
-  };
-}
-
-function patchSessionGraphDelete(
-  state: ExplorerStore,
-  sessionId: string,
-  path: string,
-  kind: ExplorerEntry["kind"],
-) {
-  const normalizedPath = normalizePath(path);
-  const parentDir = parentDirForPath(normalizedPath);
-  const nextNodesBySessionPath = Object.fromEntries(
-    Object.entries(state.nodesBySessionPath).filter(([key]) => {
-      const sessionPrefix = `${sessionId}:`;
-      if (!key.startsWith(sessionPrefix)) return true;
-      const nodePath = key.slice(sessionPrefix.length);
-      return nodePath !== normalizedPath && !(kind === "dir" && nodePath.startsWith(`${normalizedPath}/`));
-    }),
-  );
-  const nextChildPathsBySessionDir = Object.fromEntries(
-    Object.entries(state.childPathsBySessionDir).filter(([key]) => {
-      const sessionPrefix = `${sessionId}:`;
-      if (!key.startsWith(sessionPrefix)) return true;
-      const dir = key.slice(sessionPrefix.length);
-      if (dir === normalizedPath || (kind === "dir" && dir.startsWith(`${normalizedPath}/`))) {
-        return false;
-      }
-      return true;
-    }).map(([key, childPaths]) => {
-      const nextChildPaths = childPaths.filter((childPath) => childPath !== normalizedPath && !(kind === "dir" && childPath.startsWith(`${normalizedPath}/`)));
-      return [key, nextChildPaths];
-    }),
-  );
-  return {
-    nodesBySessionPath: nextNodesBySessionPath,
-    childPathsBySessionDir: {
-      ...nextChildPathsBySessionDir,
-      [dirKey(sessionId, parentDir)]: nextChildPathsBySessionDir[dirKey(sessionId, parentDir)] ?? EMPTY_DIRS,
-    },
-  };
-}
-
-function patchSessionGraphRename(
-  state: ExplorerStore,
-  sessionId: string,
-  oldPath: string,
-  newPath: string,
-  kind: ExplorerEntry["kind"],
-) {
-  const normalizedOldPath = normalizePath(oldPath);
-  const normalizedNewPath = normalizePath(newPath);
-  const oldParentDir = parentDirForPath(normalizedOldPath);
-  const newParentDir = parentDirForPath(normalizedNewPath);
-
-  const nextNodesBySessionPath: Record<string, ExplorerNode> = {};
-  Object.entries(state.nodesBySessionPath).forEach(([key, node]) => {
-    const sessionPrefix = `${sessionId}:`;
-    if (!key.startsWith(sessionPrefix)) {
-      nextNodesBySessionPath[key] = node;
-      return;
-    }
-
-    const nodePath = key.slice(sessionPrefix.length);
-    if (nodePath === normalizedOldPath || nodePath.startsWith(`${normalizedOldPath}/`)) {
-      const nextPath = replacePathPrefix(nodePath, normalizedOldPath, normalizedNewPath);
-      nextNodesBySessionPath[dirKey(sessionId, nextPath)] = {
-        ...node,
-        id: `${sessionId}:${nextPath}`,
-        path: nextPath,
-        parentPath: nodePath === normalizedOldPath
-          ? (newParentDir || null)
-          : parentDirForPath(nextPath) || null,
-        name: baseName(nextPath),
-        kind: nodePath === normalizedOldPath ? kind : node.kind,
-      };
-      return;
-    }
-
-    nextNodesBySessionPath[key] = node;
-  });
-
-  if (!nextNodesBySessionPath[dirKey(sessionId, normalizedNewPath)]) {
-    nextNodesBySessionPath[dirKey(sessionId, normalizedNewPath)] = {
-      id: `${sessionId}:${normalizedNewPath}`,
-      path: normalizedNewPath,
-      parentPath: newParentDir || null,
-      name: baseName(normalizedNewPath),
-      kind,
-    };
-  }
-
-  const nextChildPathsBySessionDir: Record<string, string[]> = {};
-  Object.entries(state.childPathsBySessionDir).forEach(([key, childPaths]) => {
-    const sessionPrefix = `${sessionId}:`;
-    if (!key.startsWith(sessionPrefix)) {
-      nextChildPathsBySessionDir[key] = childPaths;
-      return;
-    }
-
-    const dir = key.slice(sessionPrefix.length);
-    const nextDir = replacePathPrefix(dir, normalizedOldPath, normalizedNewPath);
-    const nextKey = dirKey(sessionId, nextDir);
-    nextChildPathsBySessionDir[nextKey] = childPaths.map((childPath) => replacePathPrefix(childPath, normalizedOldPath, normalizedNewPath));
-  });
-
-  const oldParentKey = dirKey(sessionId, oldParentDir);
-  if (nextChildPathsBySessionDir[oldParentKey]) {
-    nextChildPathsBySessionDir[oldParentKey] = nextChildPathsBySessionDir[oldParentKey].filter((childPath) => childPath !== normalizedOldPath);
-  }
-
-  const newParentKey = dirKey(sessionId, newParentDir);
-  const nextNewParentChildren = nextChildPathsBySessionDir[newParentKey] ?? [];
-  if (!nextNewParentChildren.includes(normalizedNewPath)) {
-    nextChildPathsBySessionDir[newParentKey] = [...nextNewParentChildren, normalizedNewPath];
-  }
-
-  return {
-    nodesBySessionPath: nextNodesBySessionPath,
-    childPathsBySessionDir: nextChildPathsBySessionDir,
-  };
-}
-
-/// 视图模型只读这几张表。用交集类型而不是整个 store，
-/// 组件就能只订阅自己真正依赖的切片并把结果 memo 住。
-export type ExplorerViewSource = ExplorerNodeState & ExplorerDirectoryCache & ExplorerNodeGraph;
-
-function buildVisibleRows(state: ExplorerDirectoryCache & ExplorerNodeGraph, sessionId: string, expandedDirSet: Set<string>): ExplorerVisibleRow[] {
-  const rows: ExplorerVisibleRow[] = [];
-  let rowIndex = 0;
-  const getLoading = (dir: string) => state.loadingBySessionPath[dirKey(sessionId, dir)] ?? false;
-  const getError = (dir: string) => state.errorBySessionPath[dirKey(sessionId, dir)] ?? null;
-  const getEntries = (dir: string) => state.childrenBySessionPath[dirKey(sessionId, dir)] ?? EMPTY_ENTRIES;
-  const getChildPaths = (dir: string) => state.childPathsBySessionDir[dirKey(sessionId, dir)] ?? EMPTY_DIRS;
-
-  const walk = (dir: string, depth: number) => {
-    const entriesByPath = new Map(getEntries(dir).map((entry) => [entry.path, entry]));
-    getChildPaths(dir).forEach((childPath) => {
-      const node = state.nodesBySessionPath[dirKey(sessionId, childPath)];
-      const entry = entriesByPath.get(childPath);
-      if (!node || !entry) return;
-
-      if (node.kind === "dir") {
-        rows.push({
-          type: "dir",
-          id: node.id,
-          key: `dir:${node.id}`,
-          index: rowIndex++,
-          name: node.name,
-          path: node.path,
-          parentPath: node.parentPath,
-          depth,
-          loading: getLoading(node.path),
-          error: getError(node.path),
-        });
-        if (expandedDirSet.has(node.path)) {
-          walk(node.path, depth + 1);
-        }
-        return;
-      }
-
+export function buildExplorerRows(
+  directories: Record<string, ExplorerDirectory> | undefined,
+  expandedDirs: Set<string>,
+  showIgnored: boolean,
+): ExplorerRow[] {
+  const rows: ExplorerRow[] = [];
+  const walk = (dir: string, depth: number, parentIgnored: boolean) => {
+    const directory = directories?.[dir];
+    if (!directory) return;
+    directory.entries?.forEach((entry) => {
+      const ignored = parentIgnored || !!entry.ignored;
+      if (ignored && !showIgnored) return;
+      const isDir = entry.kind === "dir";
       rows.push({
-        type: "file",
-        id: node.id,
-        key: `file:${node.id}`,
-        index: rowIndex++,
-        name: node.name,
-        path: node.path,
-        parentPath: node.parentPath,
-        depth,
+        type: "entry",
+        key: entry.path,
         entry,
+        depth,
+        parentPath: dir,
+        ignored,
+        loading: isDir && !!directories?.[entry.path]?.loading,
       });
+      if (isDir && expandedDirs.has(entry.path)) walk(entry.path, depth + 1, ignored);
     });
+    if (directory.error) {
+      rows.push({ type: "message", key: `error:${dir}`, depth, message: "error", detail: directory.error });
+    } else if (directory.truncated) {
+      rows.push({ type: "message", key: `truncated:${dir}`, depth, message: "truncated", detail: "" });
+    }
   };
-
-  walk("", 0);
+  walk("", 0, false);
   return rows;
 }
 
-export function hasExplorerDirectorySnapshot(state: ExplorerDirectoryCache, sessionId: string, dir = "") {
-  return dirKey(sessionId, dir) in state.childrenBySessionPath;
-}
-
-export function getExplorerDirectoryLoading(state: ExplorerDirectoryCache, sessionId: string, dir = "") {
-  return state.loadingBySessionPath[dirKey(sessionId, dir)] ?? false;
-}
-
-export function getExplorerDirectoryError(state: ExplorerDirectoryCache, sessionId: string, dir = "") {
-  return state.errorBySessionPath[dirKey(sessionId, dir)] ?? null;
-}
-
-export function selectExplorerNodeState(state: ExplorerNodeState, sessionId: string) {
-  return {
-    expandedDirs: state.expandedDirsBySession[sessionId] ?? EMPTY_DIRS,
-    selectedPath: state.selectedPathBySession[sessionId] ?? null,
-    selectedRevealMode: state.selectModeBySession[sessionId] ?? true,
-  };
-}
-
-export function selectExplorerDirectoryCache(state: ExplorerDirectoryCache, sessionId: string) {
-  return {
-    rootLoading: getExplorerDirectoryLoading(state, sessionId, ""),
-    rootError: getExplorerDirectoryError(state, sessionId, ""),
-    hasRootSnapshot: hasExplorerDirectorySnapshot(state, sessionId, ""),
-  };
-}
-
-export function selectExplorerViewModel(state: ExplorerViewSource, sessionId: string): ExplorerViewModel {
-  const nodeState = selectExplorerNodeState(state, sessionId);
-  const cacheState = selectExplorerDirectoryCache(state, sessionId);
-  const visibleRows = buildVisibleRows(state, sessionId, new Set(nodeState.expandedDirs));
-  const rowIndexByPath = Object.fromEntries(visibleRows.map((row) => [row.path, row.index]));
-  const pathByRowIndex = visibleRows.map((row) => row.path);
-  const visiblePathSet = new Set(pathByRowIndex);
-  return {
-    ...nodeState,
-    ...cacheState,
-    rowCount: visibleRows.length,
-    rowIndexByPath,
-    pathByRowIndex,
-    visiblePathSet,
-    visibleRows,
-  };
-}
-
-const EMPTY_DIRS: string[] = [];
-const EMPTY_ENTRIES: ExplorerEntry[] = [];
-
-function hasSnapshot(childrenBySessionPath: Record<string, ExplorerEntry[]>, sessionId: string, dir: string) {
-  return dirKey(sessionId, dir) in childrenBySessionPath;
-}
-
-function getEntries(childrenBySessionPath: Record<string, ExplorerEntry[]>, sessionId: string, dir: string) {
-  return childrenBySessionPath[dirKey(sessionId, dir)] ?? EMPTY_ENTRIES;
-}
-
-function inferKind(state: ExplorerStore, sessionId: string, path: string, pathKinds?: Record<string, ExplorerEntry["kind"]>) {
-  return pathKinds?.[path]
-    ?? state.nodesBySessionPath[dirKey(sessionId, path)]?.kind;
-}
-
-function patchCreate(
-  childrenBySessionPath: Record<string, ExplorerEntry[]>,
-  sessionId: string,
-  path: string,
-  kind: ExplorerEntry["kind"],
-) {
-  const parentDir = parentDirForPath(path);
-  if (!hasSnapshot(childrenBySessionPath, sessionId, parentDir)) {
-    return { nextChildrenBySessionPath: childrenBySessionPath, changed: false };
-  }
-
-  const parentEntries = getEntries(childrenBySessionPath, sessionId, parentDir);
-  const nextEntries = sortEntries([
-    ...parentEntries.filter((entry) => entry.path !== path),
-    buildEntry(path, kind),
-  ]);
-
-  return {
-    nextChildrenBySessionPath: {
-      ...childrenBySessionPath,
-      [dirKey(sessionId, parentDir)]: nextEntries,
-    },
-    changed: true,
-  };
-}
-
-function patchDelete(
-  childrenBySessionPath: Record<string, ExplorerEntry[]>,
-  sessionId: string,
-  path: string,
-  kind: ExplorerEntry["kind"],
-) {
-  const parentDir = parentDirForPath(path);
-  let nextChildrenBySessionPath = childrenBySessionPath;
-  let changed = false;
-
-  if (hasSnapshot(nextChildrenBySessionPath, sessionId, parentDir)) {
-    const parentEntries = getEntries(nextChildrenBySessionPath, sessionId, parentDir);
-    const filteredEntries = parentEntries.filter((entry) => entry.path !== path);
-    if (filteredEntries.length !== parentEntries.length) {
-      nextChildrenBySessionPath = {
-        ...nextChildrenBySessionPath,
-        [dirKey(sessionId, parentDir)]: filteredEntries,
-      };
-      changed = true;
-    }
-  }
-
-  if (kind === "dir") {
-    const filteredChildrenBySessionPath = Object.fromEntries(
-      Object.entries(nextChildrenBySessionPath).filter(([key]) => {
-        if (!key.startsWith(`${sessionId}:`)) return true;
-        const dir = key.slice(sessionId.length + 1);
-        return dir !== path && !dir.startsWith(`${path}/`);
-      }),
-    );
-    if (Object.keys(filteredChildrenBySessionPath).length !== Object.keys(nextChildrenBySessionPath).length) {
-      nextChildrenBySessionPath = filteredChildrenBySessionPath;
-      changed = true;
-    }
-  }
-
-  return { nextChildrenBySessionPath, changed };
-}
-
-function patchRename(
-  childrenBySessionPath: Record<string, ExplorerEntry[]>,
-  sessionId: string,
-  oldPath: string,
-  newPath: string,
-  kind: ExplorerEntry["kind"],
-) {
-  const oldParentDir = parentDirForPath(oldPath);
-  const newParentDir = parentDirForPath(newPath);
-  let nextChildrenBySessionPath = childrenBySessionPath;
-  let changed = false;
-
-  if (kind === "dir") {
-    const renamedChildrenBySessionPath: Record<string, ExplorerEntry[]> = {};
-    Object.entries(nextChildrenBySessionPath).forEach(([key, entries]) => {
-      if (!key.startsWith(`${sessionId}:`)) {
-        renamedChildrenBySessionPath[key] = entries;
-        return;
-      }
-      const dir = key.slice(sessionId.length + 1);
-      const nextDir = replacePathPrefix(dir, oldPath, newPath);
-      const nextKey = dirKey(sessionId, nextDir);
-      renamedChildrenBySessionPath[nextKey] = entries.map((entry) => {
-        const nextEntryPath = replacePathPrefix(entry.path, oldPath, newPath);
-        if (nextEntryPath === entry.path) return entry;
-        changed = true;
-        return {
-          ...entry,
-          path: nextEntryPath,
-          name: baseName(nextEntryPath),
-        };
-      });
-      if (nextKey !== key) {
-        changed = true;
-      }
-    });
-    nextChildrenBySessionPath = renamedChildrenBySessionPath;
-  }
-
-  if (hasSnapshot(nextChildrenBySessionPath, sessionId, oldParentDir)) {
-    const oldParentEntries = getEntries(nextChildrenBySessionPath, sessionId, oldParentDir);
-    const filteredOldEntries = oldParentEntries.filter((entry) => entry.path !== oldPath);
-    if (filteredOldEntries.length !== oldParentEntries.length || oldParentDir === newParentDir) {
-      const replacementEntries = oldParentDir === newParentDir
-        ? sortEntries([...filteredOldEntries, buildEntry(newPath, kind)])
-        : filteredOldEntries;
-      nextChildrenBySessionPath = {
-        ...nextChildrenBySessionPath,
-        [dirKey(sessionId, oldParentDir)]: replacementEntries,
-      };
-      changed = true;
-    }
-  }
-
-  if (oldParentDir !== newParentDir && hasSnapshot(nextChildrenBySessionPath, sessionId, newParentDir)) {
-    const newParentEntries = getEntries(nextChildrenBySessionPath, sessionId, newParentDir);
-    nextChildrenBySessionPath = {
-      ...nextChildrenBySessionPath,
-      [dirKey(sessionId, newParentDir)]: sortEntries([
-        ...newParentEntries.filter((entry) => entry.path !== newPath),
-        buildEntry(newPath, kind),
-      ]),
-    };
-    changed = true;
-  }
-
-  return { nextChildrenBySessionPath, changed };
-}
-
-export const useExplorerStore = create<ExplorerStore>()((set, get) => ({
-  expandedDirsBySession: {},
-  selectedPathBySession: {},
-  selectModeBySession: {},
-  childrenBySessionPath: {},
-  loadingBySessionPath: {},
-  errorBySessionPath: {},
-  nodesBySessionPath: {},
-  childPathsBySessionDir: {},
-  touchedPathsBySession: {},
-
-  setExpandedDirs: (sessionId, dirs) =>
-    set((state) => {
-      const nextDirs = [...new Set(dirs)].sort();
-      const currentDirs = state.expandedDirsBySession[sessionId] ?? [];
-      if (currentDirs.length === nextDirs.length && currentDirs.every((value, index) => value === nextDirs[index])) {
-        return {};
-      }
-      return {
-        expandedDirsBySession: {
-          ...state.expandedDirsBySession,
-          [sessionId]: nextDirs,
-        },
-      };
-    }),
-
-  toggleDir: (sessionId, dir) =>
-    set((state) => {
-      const current = new Set(state.expandedDirsBySession[sessionId] ?? []);
-      if (current.has(dir)) {
-        current.delete(dir);
-      } else {
-        current.add(dir);
-      }
-      const nextDirs = [...current].sort();
-      const currentDirs = state.expandedDirsBySession[sessionId] ?? [];
-      if (currentDirs.length === nextDirs.length && currentDirs.every((value, index) => value === nextDirs[index])) {
-        return {};
-      }
-      return {
-        expandedDirsBySession: {
-          ...state.expandedDirsBySession,
-          [sessionId]: nextDirs,
-        },
-      };
-    }),
-
-  setSelectedPath: (sessionId, path, reveal = true) =>
-    set((state) => {
-      if ((state.selectedPathBySession[sessionId] ?? null) === path && (state.selectModeBySession[sessionId] ?? true) === reveal) {
-        return {};
-      }
-      return {
-        selectedPathBySession: {
-          ...state.selectedPathBySession,
-          [sessionId]: path,
-        },
-        selectModeBySession: {
-          ...state.selectModeBySession,
-          [sessionId]: reveal,
-        },
-      };
-    }),
-
-  setDirectoryLoading: (sessionId, dir, loading) =>
-    set((state) => ({
-      loadingBySessionPath: {
-        ...state.loadingBySessionPath,
-        [dirKey(sessionId, dir)]: loading,
-      },
-    })),
-
-  setDirectoryEntries: (sessionId, dir, entries) =>
-    set((state) => {
-      const sortedEntries = sortEntries(entries);
-      const nextChildrenBySessionPath = {
-        ...state.childrenBySessionPath,
-        [dirKey(sessionId, dir)]: sortedEntries,
-      };
-      return {
-        childrenBySessionPath: nextChildrenBySessionPath,
-        errorBySessionPath: {
-          ...state.errorBySessionPath,
-          [dirKey(sessionId, dir)]: null,
-        },
-        loadingBySessionPath: {
-          ...state.loadingBySessionPath,
-          [dirKey(sessionId, dir)]: false,
-        },
-        ...patchSessionGraphDirectory(state, sessionId, dir, sortedEntries),
-      };
-    }),
-
-  setDirectoryError: (sessionId, dir, error) =>
-    set((state) => ({
-      errorBySessionPath: {
-        ...state.errorBySessionPath,
-        [dirKey(sessionId, dir)]: error,
-      },
-      loadingBySessionPath: {
-        ...state.loadingBySessionPath,
-        [dirKey(sessionId, dir)]: false,
-      },
-    })),
-
-  invalidateSessionDirectories: (sessionId, dirs = []) =>
-    set((state) => {
-      const nextChildrenBySessionPath = Object.fromEntries(
-        Object.entries(state.childrenBySessionPath).filter(([key]) => !matchesSessionDir(key, sessionId, dirs)),
-      );
-      return {
-        childrenBySessionPath: nextChildrenBySessionPath,
-        loadingBySessionPath: Object.fromEntries(
-          Object.entries(state.loadingBySessionPath).filter(([key]) => !matchesSessionDir(key, sessionId, dirs)),
-        ),
-        errorBySessionPath: Object.fromEntries(
-          Object.entries(state.errorBySessionPath).filter(([key]) => !matchesSessionDir(key, sessionId, dirs)),
-        ),
-        ...removeSessionGraphDirectories(state, sessionId, dirs),
-      };
-    }),
-
-  markTouchedPaths: (sessionId, paths) =>
-    set((state) => ({
-      touchedPathsBySession: {
-        ...state.touchedPathsBySession,
-        [sessionId]: [...new Set([...(state.touchedPathsBySession[sessionId] ?? EMPTY_DIRS), ...paths])],
-      },
-    })),
-
-  clearTouchedPaths: (sessionId) =>
-    set((state) => ({
-      touchedPathsBySession: {
-        ...state.touchedPathsBySession,
-        [sessionId]: EMPTY_DIRS,
-      },
-    })),
-
-  removeSessionData: (sessionId) =>
-    set((state) => {
-      const prefix = `${sessionId}:`;
-
-      const dropPrefixed = <V>(record: Record<string, V>): Record<string, V> => {
-        let changed = false;
-        const next: Record<string, V> = {};
-        for (const [key, value] of Object.entries(record)) {
-          if (key.startsWith(prefix)) {
-            changed = true;
-            continue;
-          }
-          next[key] = value;
-        }
-        // 没命中就返回原引用，避免无谓的重渲染
-        return changed ? next : record;
-      };
-
-      const dropKey = <V>(record: Record<string, V>): Record<string, V> => {
-        if (!(sessionId in record)) return record;
-        const next = { ...record };
-        delete next[sessionId];
-        return next;
-      };
-
-      return {
-        expandedDirsBySession: dropKey(state.expandedDirsBySession),
-        selectedPathBySession: dropKey(state.selectedPathBySession),
-        selectModeBySession: dropKey(state.selectModeBySession),
-        touchedPathsBySession: dropKey(state.touchedPathsBySession),
-        childrenBySessionPath: dropPrefixed(state.childrenBySessionPath),
-        loadingBySessionPath: dropPrefixed(state.loadingBySessionPath),
-        errorBySessionPath: dropPrefixed(state.errorBySessionPath),
-        nodesBySessionPath: dropPrefixed(state.nodesBySessionPath),
-        childPathsBySessionDir: dropPrefixed(state.childPathsBySessionDir),
-      };
-    }),
-
-  applyWatcherEvent: (sessionId, event) => {
-    if (event.eventType === "change") {
-      const touched = event.paths
-        .map((path) => normalizePath(path))
-        .filter((path) => !!get().nodesBySessionPath[dirKey(sessionId, path)]);
-      if (touched.length > 0) {
-        get().markTouchedPaths(sessionId, touched);
-        return true;
-      }
-      return false;
-    }
-
-    if (event.eventType === "git" || event.eventType === "batch") {
-      return false;
-    }
-
-    const state = get();
-    let nextChildrenBySessionPath = state.childrenBySessionPath;
-    let changed = false;
-
-    let graphPatch: Pick<ExplorerNodeGraph, "nodesBySessionPath" | "childPathsBySessionDir"> | null = null;
-
-    if (event.eventType === "rename" && event.renamePairs && event.renamePairs.length > 0) {
-      event.renamePairs.forEach(({ oldPath, newPath }) => {
-        const normalizedOldPath = normalizePath(oldPath);
-        const normalizedNewPath = normalizePath(newPath);
-        const kind = inferKind(state, sessionId, normalizedNewPath, event.pathKinds)
-          ?? inferKind(state, sessionId, normalizedOldPath, event.pathKinds)
-          ?? "file";
-        const result = patchRename(nextChildrenBySessionPath, sessionId, normalizedOldPath, normalizedNewPath, kind);
-        nextChildrenBySessionPath = result.nextChildrenBySessionPath;
-        if (result.changed) {
-          graphPatch = patchSessionGraphRename(graphPatch ? { ...state, ...graphPatch } as ExplorerStore : state, sessionId, normalizedOldPath, normalizedNewPath, kind);
-        }
-        changed = changed || result.changed;
-      });
-    } else if (event.eventType === "create") {
-      event.paths.forEach((path) => {
-        const normalizedPath = normalizePath(path);
-        const kind = inferKind(state, sessionId, normalizedPath, event.pathKinds) ?? "file";
-        const result = patchCreate(nextChildrenBySessionPath, sessionId, normalizedPath, kind);
-        nextChildrenBySessionPath = result.nextChildrenBySessionPath;
-        if (result.changed) {
-          graphPatch = patchSessionGraphCreate(graphPatch ? { ...state, ...graphPatch } as ExplorerStore : state, sessionId, normalizedPath, kind);
-        }
-        changed = changed || result.changed;
-      });
-    } else if (event.eventType === "delete") {
-      event.paths.forEach((path) => {
-        const normalizedPath = normalizePath(path);
-        const kind = inferKind(state, sessionId, normalizedPath, event.pathKinds) ?? "file";
-        const result = patchDelete(nextChildrenBySessionPath, sessionId, normalizedPath, kind);
-        nextChildrenBySessionPath = result.nextChildrenBySessionPath;
-        if (result.changed) {
-          graphPatch = patchSessionGraphDelete(graphPatch ? { ...state, ...graphPatch } as ExplorerStore : state, sessionId, normalizedPath, kind);
-        }
-        changed = changed || result.changed;
-      });
-    }
-
-    if (!changed) {
-      return false;
-    }
-
-    if (!graphPatch) {
-      const nextGraph = buildNodeGraph({
-        childrenBySessionPath: nextChildrenBySessionPath,
-        loadingBySessionPath: state.loadingBySessionPath,
-        errorBySessionPath: state.errorBySessionPath,
-      }, sessionId);
-      graphPatch = replaceSessionGraph(state, sessionId, nextGraph);
-    }
-
-    set(() => ({
-      childrenBySessionPath: nextChildrenBySessionPath,
-      ...graphPatch,
-    }));
-
+function readShowIgnored() {
+  try {
+    return window.localStorage.getItem(SHOW_IGNORED_KEY) !== "false";
+  } catch {
     return true;
-  },
-}));
+  }
+}
+
+function without<V>(record: Record<string, V>, key: string): Record<string, V> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+export const useExplorerStore = create<ExplorerStore>()((set) => {
+  const updateDirectory = (sessionId: string, dir: string, patch: Partial<ExplorerDirectory>) =>
+    set((state) => {
+      const current = state.directoriesBySession[sessionId] ?? {};
+      // 读取期间缓存已被释放或作废：迟到的结果不能让旧目录复活
+      if (!patch.loading && !current[dir]) return {};
+      const directories = { ...current, [dir]: { ...(current[dir] ?? EMPTY_DIRECTORY), ...patch } };
+      let excess = Object.keys(directories).length - MAX_CACHED_DIRECTORIES;
+      if (excess > 0) {
+        const visible = visibleDirectories(state.expandedDirsBySession[sessionId] ?? EMPTY_DIRS);
+        for (const key of Object.keys(directories)) {
+          if (excess <= 0) break;
+          if (key === dir || visible.has(key)) continue;
+          delete directories[key];
+          excess -= 1;
+        }
+      }
+      return { directoriesBySession: { ...state.directoriesBySession, [sessionId]: directories } };
+    });
+
+  return {
+    directoriesBySession: {},
+    expandedDirsBySession: {},
+    selectedPathBySession: {},
+    revealBySession: {},
+    showIgnored: readShowIgnored(),
+
+    setShowIgnored: (showIgnored) => {
+      try {
+        window.localStorage.setItem(SHOW_IGNORED_KEY, String(showIgnored));
+      } catch {
+        // 只是显示偏好，存不下就只在本次生效
+      }
+      set({ showIgnored });
+    },
+
+    setExpandedDirs: (sessionId, dirs) => set((state) => ({
+      expandedDirsBySession: { ...state.expandedDirsBySession, [sessionId]: [...new Set(dirs)].sort() },
+    })),
+
+    toggleDir: (sessionId, dir) => set((state) => {
+      const current = state.expandedDirsBySession[sessionId] ?? EMPTY_DIRS;
+      const next = current.includes(dir) ? current.filter((item) => item !== dir) : [...current, dir].sort();
+      return { expandedDirsBySession: { ...state.expandedDirsBySession, [sessionId]: next } };
+    }),
+
+    setSelectedPath: (sessionId, path, reveal = true) => set((state) => ({
+      selectedPathBySession: { ...state.selectedPathBySession, [sessionId]: path },
+      ...(path && (reveal === true || reveal === "force")
+        ? { revealBySession: { ...state.revealBySession, [sessionId]: { path, force: reveal === "force" } } }
+        : {}),
+    })),
+
+    setDirectoryLoading: (sessionId, dir) => updateDirectory(sessionId, dir, { loading: true }),
+
+    setDirectoryEntries: (sessionId, dir, entries, truncated) =>
+      updateDirectory(sessionId, dir, { entries, truncated, loading: false, error: null }),
+
+    setDirectoryError: (sessionId, dir, error) =>
+      updateDirectory(sessionId, dir, { error, loading: false }),
+
+    forgetPath: (sessionId, path) => set((state) => {
+      const selected = state.selectedPathBySession[sessionId];
+      return {
+        directoriesBySession: {
+          ...state.directoriesBySession,
+          [sessionId]: Object.fromEntries(
+            Object.entries(state.directoriesBySession[sessionId] ?? {}).filter(([dir]) => !isSameOrInside(dir, path)),
+          ),
+        },
+        expandedDirsBySession: {
+          ...state.expandedDirsBySession,
+          [sessionId]: (state.expandedDirsBySession[sessionId] ?? EMPTY_DIRS).filter((dir) => !isSameOrInside(dir, path)),
+        },
+        ...(selected && isSameOrInside(selected, path)
+          ? { selectedPathBySession: { ...state.selectedPathBySession, [sessionId]: null } }
+          : {}),
+      };
+    }),
+
+    renamePath: (sessionId, oldPath, newPath) => set((state) => {
+      const move = (path: string) => renamedPath(path, oldPath, newPath) ?? path;
+      const selected = state.selectedPathBySession[sessionId] ?? null;
+      return {
+        // 移动过的目录重新读取即可，不必改写缓存里的每个条目
+        directoriesBySession: {
+          ...state.directoriesBySession,
+          [sessionId]: Object.fromEntries(
+            Object.entries(state.directoriesBySession[sessionId] ?? {}).filter(([dir]) => !isSameOrInside(dir, oldPath)),
+          ),
+        },
+        expandedDirsBySession: {
+          ...state.expandedDirsBySession,
+          [sessionId]: (state.expandedDirsBySession[sessionId] ?? EMPTY_DIRS).map(move).sort(),
+        },
+        selectedPathBySession: { ...state.selectedPathBySession, [sessionId]: selected && move(selected) },
+      };
+    }),
+
+    applyWatcherEvent: (sessionId, event) => set((state) => {
+      const directories = state.directoriesBySession[sessionId];
+      if (!directories || event.eventType === "change" || event.eventType === "git") return {};
+      const visible = visibleDirectories(state.expandedDirsBySession[sessionId] ?? EMPTY_DIRS);
+      const stale = event.paths
+        .flatMap((path) => [path, parentPathOf(path)])
+        .filter((dir) => dir in directories && !visible.has(dir));
+      if (stale.length === 0) return {};
+      const next = { ...directories };
+      stale.forEach((dir) => delete next[dir]);
+      return { directoriesBySession: { ...state.directoriesBySession, [sessionId]: next } };
+    }),
+
+    releaseDirectories: (sessionId) => set((state) => ({
+      directoriesBySession: without(state.directoriesBySession, sessionId),
+    })),
+
+    removeSessionData: (sessionId) => set((state) => ({
+      directoriesBySession: without(state.directoriesBySession, sessionId),
+      expandedDirsBySession: without(state.expandedDirsBySession, sessionId),
+      selectedPathBySession: without(state.selectedPathBySession, sessionId),
+      revealBySession: without(state.revealBySession, sessionId),
+    })),
+  };
+});

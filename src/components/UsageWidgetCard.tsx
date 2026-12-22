@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatDate, formatTime, useAppI18n } from "../i18n";
 import { RUNNER_LABELS, type RunnerType } from "../store/settingsStore";
@@ -6,15 +6,18 @@ import { useSessionStore } from "../store/sessionStore";
 
 interface RunnerUsageSnapshot {
   runner_type: string;
-  source: string;
   plan: string | null;
   five_hour_used_percent: number | null;
   five_hour_resets_at_ms: number | null;
+  five_hour_label: string | null;
   seven_day_used_percent: number | null;
   seven_day_resets_at_ms: number | null;
+  seven_day_label: string | null;
+  model_limits: { model: string; used_percent: number; resets_at_ms: number | null }[];
   credits_balance: string | null;
   credits_unlimited: boolean;
   last_refreshed_at_ms: number;
+  stale: boolean;
   error_code: string | null;
   error_detail: string | null;
 }
@@ -22,15 +25,18 @@ interface RunnerUsageSnapshot {
 function emptySnapshot(runnerType: string, errorDetail: string): RunnerUsageSnapshot {
   return {
     runner_type: runnerType,
-    source: "unsupported",
     plan: null,
     five_hour_used_percent: null,
     five_hour_resets_at_ms: null,
+    five_hour_label: null,
     seven_day_used_percent: null,
     seven_day_resets_at_ms: null,
+    seven_day_label: null,
+    model_limits: [],
     credits_balance: null,
     credits_unlimited: false,
     last_refreshed_at_ms: Date.now(),
+    stale: false,
     error_code: "requestFailed",
     error_detail: errorDetail,
   };
@@ -50,13 +56,14 @@ function FlatProgress({ label, usedPercent, reset }: {
   usedPercent: number;
   reset: { top: string; bottom: string };
 }) {
+  const { t } = useAppI18n();
   const leftPercent = Math.max(0, Math.min(100, 100 - usedPercent));
   const tone = leftPercent <= 15 ? "var(--ci-red)" : leftPercent <= 40 ? "var(--ci-yellow-dark)" : "var(--ci-accent)";
   return (
     <div style={{ display: "grid", gap: 6, padding: "8px 9px", borderRadius: 10, background: "var(--ci-surface)", border: "1px solid var(--ci-toolbar-border)" }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
-        <span style={{ fontSize: 10, color: "var(--ci-text-dim)", textTransform: "uppercase", letterSpacing: "0.06em" }}>{label} limit</span>
-        <span style={{ fontSize: 11, color: tone, fontWeight: 600 }}>{leftPercent.toFixed(0)}% left</span>
+        <span style={{ fontSize: 10, color: "var(--ci-text-dim)", textTransform: "uppercase", letterSpacing: "0.06em" }}>{t("usage.limit", { label })}</span>
+        <span style={{ fontSize: 11, color: tone, fontWeight: 600 }}>{t("usage.left", { value: leftPercent.toFixed(0) })}</span>
       </div>
       <div style={{ height: 6, background: "var(--ci-btn-ghost-bg)", borderRadius: 999, overflow: "hidden" }}>
         <div style={{ width: `${leftPercent}%`, height: "100%", background: tone, borderRadius: 999 }} />
@@ -79,53 +86,41 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
   const [snapshot, setSnapshot] = useState<RunnerUsageSnapshot | null>(null);
   // Drives the relative "updated Xm ago" label without refetching.
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const refreshAbortRef = useRef(false);
+  // 只有最新一次请求可以写入状态；切换 runner 或卸载时递增，使在途请求作废。
+  const requestIdRef = useRef(0);
 
   const runnerType = useMemo<RunnerType>(() => {
     const session = sessions.find((item) => item.id === expandedSessionId) ?? null;
     return session?.runner.type ?? "claude-code";
   }, [expandedSessionId, sessions]);
 
-  const handleRefresh = async () => {
-    if (loading) return;
+  const handleRefresh = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
-    const requestRunner = runnerType;
+    let next: RunnerUsageSnapshot;
     try {
-      const next = await invoke<RunnerUsageSnapshot>("refresh_runner_usage", { runnerType: requestRunner });
-      if (refreshAbortRef.current || requestRunner !== runnerType) return;
-      setSnapshot(next);
-      setNowMs(Date.now());
+      next = await invoke<RunnerUsageSnapshot>("refresh_runner_usage", { runnerType });
     } catch (error) {
-      if (refreshAbortRef.current || requestRunner !== runnerType) return;
-      setSnapshot(emptySnapshot(requestRunner, error instanceof Error ? error.message : String(error)));
-      setNowMs(Date.now());
-    } finally {
-      if (!refreshAbortRef.current) {
-        setLoading(false);
-      }
+      next = emptySnapshot(runnerType, error instanceof Error ? error.message : String(error));
     }
-  };
+    if (requestId !== requestIdRef.current) return;
+    setSnapshot(next);
+    setNowMs(Date.now());
+    setLoading(false);
+  }, [runnerType]);
 
   // 卡片没有停靠进可见 slot 时它的 portal 容器是游离节点，不该继续每 3 分钟拉一次用量。
   useEffect(() => {
-    refreshAbortRef.current = false;
-    if (!active) {
-      return () => {
-        refreshAbortRef.current = true;
-      };
-    }
+    if (!active) return;
     setSnapshot(null);
-    setLoading(false);
     void handleRefresh();
-    const timer = window.setInterval(() => {
-      void handleRefresh();
-    }, 3 * 60 * 1000);
+    const timer = window.setInterval(() => void handleRefresh(), 3 * 60 * 1000);
     return () => {
-      refreshAbortRef.current = true;
+      requestIdRef.current += 1;
+      setLoading(false);
       window.clearInterval(timer);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runnerType, active]);
+  }, [handleRefresh, active]);
 
   useEffect(() => {
     const tick = window.setInterval(() => setNowMs(Date.now()), 30 * 1000);
@@ -135,8 +130,9 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
   const updatedLabel = useMemo(() => {
     if (!snapshot?.last_refreshed_at_ms) return "";
     const minutes = Math.max(0, Math.floor((nowMs - snapshot.last_refreshed_at_ms) / 60000));
-    return minutes < 1 ? t("usage.updatedJustNow") : t("usage.updatedAgo", { minutes });
-  }, [nowMs, snapshot?.last_refreshed_at_ms, t]);
+    const age = minutes < 1 ? t("usage.updatedJustNow") : t("usage.updatedAgo", { minutes });
+    return snapshot.stale ? t("usage.stale", { age }) : age;
+  }, [nowMs, snapshot?.last_refreshed_at_ms, snapshot?.stale, t]);
 
   const errorText = snapshot?.error_code
     ? t(`usage.error.${snapshot.error_code}`, { defaultValue: t("usage.error.unknown") })
@@ -163,7 +159,7 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
             {RUNNER_LABELS[runnerType]}
         </div>
         <button
-          onClick={handleRefresh}
+          onClick={() => void handleRefresh()}
           disabled={loading}
           style={{
             background: "var(--ci-btn-ghost-bg)",
@@ -191,7 +187,7 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
 
         {snapshot?.five_hour_used_percent !== null && snapshot?.five_hour_used_percent !== undefined && (
           <FlatProgress
-            label="5h"
+            label={snapshot.five_hour_label ?? "5h"}
             usedPercent={snapshot.five_hour_used_percent}
             reset={formatReset(snapshot.five_hour_resets_at_ms, locale)}
           />
@@ -199,16 +195,24 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
 
         {snapshot?.seven_day_used_percent !== null && snapshot?.seven_day_used_percent !== undefined && (
           <FlatProgress
-            label="7d"
+            label={snapshot.seven_day_label ?? "7d"}
             usedPercent={snapshot.seven_day_used_percent}
             reset={formatReset(snapshot.seven_day_resets_at_ms, locale)}
           />
         )}
 
-        {snapshot?.credits_balance && (
+        {snapshot?.model_limits.map((limit) => (
+          <FlatProgress
+            key={limit.model}
+            label={`7d ${limit.model}`}
+            usedPercent={limit.used_percent}
+            reset={formatReset(limit.resets_at_ms, locale)}
+          />
+        ))}
+
+        {snapshot && (snapshot.credits_balance || snapshot.credits_unlimited) && (
           <div style={{ fontSize: 11, color: "var(--ci-text-dim)", padding: "0 2px" }}>
-            {t("usage.credits", { value: snapshot.credits_balance })}
-            {snapshot.credits_unlimited ? ` · ${t("usage.creditsUnlimited")}` : ""}
+            {t("usage.credits", { value: snapshot.credits_unlimited ? t("usage.creditsUnlimited") : snapshot.credits_balance })}
           </div>
         )}
 

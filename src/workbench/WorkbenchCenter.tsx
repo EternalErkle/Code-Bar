@@ -3,10 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppI18n } from "../i18n";
 import { NewSessionForm } from "../components/NewSessionForm";
-import { SplitDetailHost } from "../components/SplitSwapLayout";
+import { SplitDetailHost } from "../components/SessionDetailDock";
 import { ExploreEditor } from "../components/ExploreMode";
 import { showSessionSurface, showExplorer, showScm } from "../services/workbenchCommands";
-import { sanitizeRunnerConfig, useSettingsStore } from "../store/settingsStore";
 import { useWorkspaceStore } from "../store/workspaceStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
@@ -117,12 +116,6 @@ function WorkbenchWelcome({ session }: { session: ClaudeSession | null }) {
   const addWorkspace = useWorkspaceStore((s) => s.addWorkspace);
   const activeWorkspace = useWorkspaceStore((s) => s.workspaces.find((workspace) => workspace.id === s.activeWorkspaceId) ?? null);
   const sessions = useSessionStore((s) => s.sessions);
-  const addSession = useSessionStore((s) => s.addSession);
-  const setActiveSession = useSessionStore((s) => s.setActiveSession);
-  const setExpandedSession = useSessionStore((s) => s.setExpandedSession);
-  const markWorktreeReady = useSessionStore((s) => s.markWorktreeReady);
-  const focusSession = useWorkbenchStore((s) => s.focusSession);
-  const runner = sanitizeRunnerConfig(useSettingsStore((s) => s.settings.runner));
   const hasWorkspace = workspaces.length > 0;
   const recentSessions = activeWorkspace
     ? sessions.filter((item) => item.workspaceId === activeWorkspace.id).slice(0, 5)
@@ -158,75 +151,6 @@ function WorkbenchWelcome({ session }: { session: ClaudeSession | null }) {
   };
 
   const [showNewSessionForm, setShowNewSessionForm] = useState(false);
-
-  const handleNewSession = async (name: string) => {
-    setShowNewSessionForm(false);
-    if (!activeWorkspace) return;
-
-    let id: string;
-    if ("__TAURI_INTERNALS__" in window) {
-      try {
-        id = await invoke<string>("reserve_session_id", {
-          workspaces: workspaces.map((workspace) => ({
-            workspaceId: workspace.id,
-            workspacePath: workspace.path,
-          })),
-          existingSessionIds: sessions.map((item) => item.id),
-        });
-      } catch {
-        return;
-      }
-    } else {
-      const maxId = sessions
-        .map((item) => Number(item.id))
-        .filter((value) => !Number.isNaN(value))
-        .reduce((max, value) => Math.max(max, value), 0);
-      id = String(maxId + 1);
-    }
-
-    addSession(id, activeWorkspace.id, activeWorkspace.path, name || undefined, { ...runner });
-    setActiveSession(id);
-    setExpandedSession(id);
-    focusSession(id);
-
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("clear_deleted_items", {
-        sessionIds: [id],
-        workspaceIds: [],
-        sessionRefs: [{ sessionId: id, workspaceId: activeWorkspace.id }],
-        workspaceRefs: [],
-      }).catch(() => {});
-      await invoke("remember_session_workdir", {
-        sessionId: id,
-        workdir: activeWorkspace.path,
-      }).catch(() => {});
-      try {
-        const result = await invoke<{
-          worktree_path: string;
-          branch: string;
-          base_branch: string;
-        } | null>("setup_session_worktree", {
-          workdir: activeWorkspace.path,
-          sessionId: id,
-          name: name || null,
-        });
-        if (result) {
-          await invoke("remember_session_workdir", {
-            sessionId: id,
-            workdir: result.worktree_path,
-          }).catch(() => {});
-          useSessionStore.getState().updateSession(id, {
-            workdir: result.worktree_path,
-            worktreePath: result.worktree_path,
-            branchName: result.branch,
-            baseBranch: result.base_branch,
-          });
-        }
-      } catch {}
-    }
-
-    markWorktreeReady(id);
-  };
 
   return (
     <div style={{ width: "100%", height: "100%", overflowY: "auto" }}>
@@ -282,10 +206,11 @@ function WorkbenchWelcome({ session }: { session: ClaudeSession | null }) {
                       onClick={() => setShowNewSessionForm(true)}
                       action={<WelcomeAction label={t("workbench.welcome.new")} accent onClick={() => setShowNewSessionForm(true)} />}
                     />
-                    {showNewSessionForm && (
+                    {showNewSessionForm && activeWorkspace && (
                       <NewSessionForm
-                        onCreate={(name) => { void handleNewSession(name); }}
-                        onCancel={() => setShowNewSessionForm(false)}
+                        key={activeWorkspace.id}
+                        workspace={activeWorkspace}
+                        onClose={() => setShowNewSessionForm(false)}
                       />
                     )}
                   </>

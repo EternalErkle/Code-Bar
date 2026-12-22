@@ -1,4 +1,5 @@
 import type { StateStorage } from "zustand/middleware";
+import { isSameFolder } from "../services/paths";
 
 const PERSIST_KEYS = [
   "code-bar-sessions",
@@ -208,7 +209,7 @@ function matchesDeletedWorkspace(
   return deleted.workspaceRefs.some((ref) => {
     if (ref.workspaceId !== workspace.id) return false;
     const deletedPath = normalizePath(ref.path);
-    return !deletedPath || deletedPath === normalizePath(workspace.path);
+    return !deletedPath || isSameFolder(deletedPath, normalizePath(workspace.path));
   });
 }
 
@@ -228,7 +229,8 @@ function sanitizePersistedSession<T extends PersistedSessionLike>(session: T, mo
     workdir: movedPath(session.workdir, moves),
     worktreePath: movedPath(session.worktreePath, moves),
     diffFiles: [],
-    output: [],
+    // Removed field: undefined keys are dropped by JSON.stringify.
+    output: undefined,
     pid: undefined,
   } as T;
 }
@@ -422,20 +424,24 @@ export async function bootstrapPersistState(): Promise<void> {
 const UI_STATE_WRITE_DELAY = 400;
 const pendingUiStateWrites = new Map<string, string>();
 let uiStateFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let sentUiStateWrites: Promise<unknown> = Promise.resolve();
 
-function flushUiStateWrites(): void {
+function flushUiStateWrites(): Promise<void> {
   if (uiStateFlushTimer) {
     clearTimeout(uiStateFlushTimer);
     uiStateFlushTimer = null;
   }
-  if (pendingUiStateWrites.size === 0) return;
-
   const entries = [...pendingUiStateWrites.entries()];
   pendingUiStateWrites.clear();
-  for (const [key, value] of entries) {
-    void invokeSafe("save_ui_state", { key, value });
-  }
+  sentUiStateWrites = Promise.all([
+    sentUiStateWrites,
+    ...entries.map(([key, value]) => invokeSafe("save_ui_state", { key, value })),
+  ]);
+  return sentUiStateWrites.then(() => undefined);
 }
+
+/// Resolves once every pending write has reached the backend.
+export const flushUiState = flushUiStateWrites;
 
 function scheduleUiStateWrite(key: string, value: string): void {
   pendingUiStateWrites.set(key, value);
@@ -460,7 +466,7 @@ function safeLocalSet(key: string, value: string): boolean {
     window.localStorage.setItem(key, value);
     return true;
   } catch (error) {
-    console.warn(`[persist] localStorage 写入失败，改用文件镜像: ${key}`, error);
+    console.warn(`[persist] localStorage write failed, using the file mirror: ${key}`, error);
     // 残留的超大旧值会一直占着配额，导致后续写入全部失败。
     // 此时文件写入已经排好队，移除缓存键可以自愈；
     // 下次启动会从文件重新填充。

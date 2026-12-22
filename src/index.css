@@ -44,12 +44,13 @@
   --ci-added-text: #4cd964;
   --ci-deleted-bg: rgba(255,69,58,0.10);
   --ci-deleted-text: #ff6b6b;
-  --ci-scrollbar: rgba(255,255,255,0.15);
+  --ci-scrollbar: rgba(255,255,255,0.28);
   --ci-btn-ghost-bg: rgba(255,255,255,0.07);
   --ci-btn-ghost-hover: rgba(255,255,255,0.14);
   --ci-close-bg: rgba(255,255,255,0.08);
   --ci-close-border: rgba(255,255,255,0.10);
   --ci-window-bg: rgb(28,28,30);
+  --ci-dialog-bg: rgb(44,44,46);
   --ci-window-edge: rgba(255,255,255,0.10);
   --ci-window-shadow: 0 18px 44px rgba(0,0,0,0.34);
   --ci-panel-grad: var(--ci-surface);
@@ -129,12 +130,13 @@
   --ci-added-text: #1a7f37;
   --ci-deleted-bg: rgba(255,59,48,0.08);
   --ci-deleted-text: #c0392b;
-  --ci-scrollbar: rgba(29,53,87,0.08);
+  --ci-scrollbar: rgba(29,53,87,0.28);
   --ci-btn-ghost-bg: rgba(255,255,255,0.05);
   --ci-btn-ghost-hover: rgba(255,255,255,0.09);
   --ci-close-bg: rgba(255,255,255,0.07);
   --ci-close-border: rgba(255,255,255,0.14);
   --ci-window-bg: transparent;
+  --ci-dialog-bg: rgb(255,255,255);
   --ci-window-edge: rgba(255,255,255,0.16);
   --ci-window-shadow: 0 12px 34px rgba(89,110,140,0.08);
   --ci-panel-grad: rgba(255,255,255,0.05);
@@ -213,12 +215,13 @@
   --ci-added-text: #1a7f37;
   --ci-deleted-bg: rgba(255,59,48,0.08);
   --ci-deleted-text: #c0392b;
-  --ci-scrollbar: rgba(0,0,0,0.12);
+  --ci-scrollbar: rgba(0,0,0,0.28);
   --ci-btn-ghost-bg: rgba(0,0,0,0.04);
   --ci-btn-ghost-hover: rgba(0,0,0,0.08);
   --ci-close-bg: rgba(0,0,0,0.05);
   --ci-close-border: rgba(0,0,0,0.08);
   --ci-window-bg: rgb(246,246,248);
+  --ci-dialog-bg: rgb(255,255,255);
   --ci-window-edge: rgba(0,0,0,0.06);
   --ci-window-shadow: 0 18px 40px rgba(0,0,0,0.14);
   --ci-panel-grad: var(--ci-surface);
@@ -265,6 +268,15 @@
   --ci-pty-term-bg: #0a0a0c;
 }
 
+/* Only macOS gets a rounded, app-drawn shell. Other systems frame the window themselves.
+   Declared after the themes and with higher specificity, so it wins over their values. */
+html[data-platform="other"],
+html[data-maximized] {
+  --ci-shell-radius: 0px;
+  --ci-window-shadow: none;
+  --ci-window-edge: transparent;
+}
+
 *,
 *::before,
 *::after {
@@ -299,6 +311,120 @@ select {
   font: inherit;
 }
 
+/* ── Window chrome ─────────────────────────────────────────── */
+
+.ci-titlebar {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  height: 36px;
+  color: var(--ci-text);
+  background: var(--ci-toolbar-bg);
+  border-bottom: 1px solid var(--ci-toolbar-border);
+}
+
+.ci-titlebar-lights {
+  display: flex;
+  align-items: center;
+  padding-inline-start: 14px;
+}
+
+.ci-titlebar-name {
+  flex: 1;
+  align-self: center;
+  padding-inline: 14px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ci-caption-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  color: var(--ci-text);
+  background: transparent;
+  border: none;
+}
+
+.ci-caption-button:hover {
+  background: var(--ci-btn-ghost-hover);
+}
+
+.ci-caption-button:focus-visible {
+  outline: 2px solid var(--ci-accent);
+  outline-offset: -2px;
+}
+
+.ci-caption-close:hover {
+  color: #ffffff;
+  background: #c42b1c;
+}
+
+.ci-dialog {
+  width: min(420px, calc(100vw - 48px));
+  margin: auto;
+  padding: 20px;
+  color: var(--ci-text);
+  background: var(--ci-dialog-bg);
+  border: 1px solid var(--ci-border-med);
+  border-radius: 12px;
+  box-shadow: var(--ci-card-shadow-strong);
+}
+
+.ci-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.ci-dialog h2 {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.ci-dialog ul {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  list-style: none;
+}
+
+.ci-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.ci-dialog-actions button {
+  padding: 7px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ci-text);
+  background: var(--ci-btn-ghost-bg);
+  border: 1px solid var(--ci-border-med);
+  border-radius: 8px;
+}
+
+.ci-dialog-actions button:hover:not(:disabled) {
+  background: var(--ci-btn-ghost-hover);
+}
+
+.ci-dialog-actions button:focus-visible {
+  outline: 2px solid var(--ci-accent);
+  outline-offset: 2px;
+}
+
+.ci-dialog-actions button:disabled {
+  opacity: 0.6;
+}
+
+.ci-dialog-actions .ci-dialog-danger,
+.ci-dialog-actions .ci-dialog-danger:hover:not(:disabled) {
+  color: #ffffff;
+  background: #c42b1c;
+  border-color: transparent;
+}
+
 [data-theme="glass"] .ci-pty-terminal .xterm .xterm-scrollable-element > .scrollbar.vertical {
   width: 4px !important;
   right: 1px !important;
@@ -316,11 +442,39 @@ select {
   scrollbar-color: rgba(16, 38, 61, 0.14) transparent;
 }
 
-/* 全局隐藏 WebKit 滚动条（保留滚动功能，只隐藏视觉滚动条轨道） */
 ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ci-scrollbar);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ci-text-dim);
+}
+
+/* xterm draws its own scrollbar. */
+.xterm .xterm-viewport::-webkit-scrollbar {
   display: none;
-  width: 0;
-  height: 0;
+}
+
+:where(button, a, input, textarea, select, [role="separator"], [tabindex]):focus-visible {
+  outline: 2px solid var(--ci-accent);
+  outline-offset: -2px;
+}
+
+/* The radio itself is visually hidden, so its card shows the focus ring. */
+.ci-choice input:focus-visible + * {
+  outline: 2px solid var(--ci-accent);
+  outline-offset: 2px;
 }
 
 ::selection {

@@ -1,16 +1,18 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { isSameFolder } from "../services/paths";
 import { mirroredPersistStorage } from "./persistStorage";
+import type { SessionIsolation } from "./sessionStore";
 
 export const WORKSPACE_COLORS = [
-  { id: "blue",   hex: "#3b82f6", label: "蓝" },
-  { id: "green",  hex: "#22c55e", label: "绿" },
-  { id: "purple", hex: "#a855f7", label: "紫" },
-  { id: "orange", hex: "#f97316", label: "橙" },
-  { id: "red",    hex: "#ef4444", label: "红" },
-  { id: "yellow", hex: "#eab308", label: "黄" },
-  { id: "gray",   hex: "#6b7280", label: "灰" },
+  { id: "blue",   hex: "#3b82f6" },
+  { id: "green",  hex: "#22c55e" },
+  { id: "purple", hex: "#a855f7" },
+  { id: "orange", hex: "#f97316" },
+  { id: "red",    hex: "#ef4444" },
+  { id: "yellow", hex: "#eab308" },
+  { id: "gray",   hex: "#6b7280" },
 ] as const;
 
 export type WorkspaceColorId = typeof WORKSPACE_COLORS[number]["id"];
@@ -23,9 +25,23 @@ export interface Workspace {
   id: string;
   name: string;
   path: string;
+  /// Further repositories of the project. `path` is the main one.
+  extraRepos?: string[];
   color: WorkspaceColorId;
   createdAt: number;
   order: number;
+  /// 新建 session 时预选的隔离方式与基础分支
+  defaultIsolation?: Exclude<SessionIsolation, "existing">;
+  defaultBaseBranch?: string;
+  /// Claude keeps its memory in the project folder instead of its own. Missing means yes.
+  projectMemory?: boolean;
+  /// Ids of the MCP servers that sessions start. Missing means all of them.
+  mcpServers?: string[];
+}
+
+/// Every repository of a project, the main one first.
+export function projectRepos(workspace: Workspace): string[] {
+  return [workspace.path, ...(workspace.extraRepos ?? [])];
 }
 
 interface WorkspaceStore {
@@ -35,14 +51,17 @@ interface WorkspaceStore {
   removeWorkspace: (id: string) => void;
   setActiveWorkspace: (id: string) => void;
   bringToFront: (id: string) => void;
-  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color">>) => void;
+  addRepo: (id: string, path: string) => void;
+  /// Without the main repository, the next one takes its place. The last one stays.
+  removeRepo: (id: string, path: string) => void;
+  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch" | "projectMemory" | "mcpServers">>) => void;
 }
 
 let _wid = Date.now();
 function makeId() { return String(_wid++); }
 
 export function pathBasename(p: string): string {
-  return p.replace(/\/$/, "").split("/").pop() || p;
+  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 }
 
 const COLOR_CYCLE: WorkspaceColorId[] = ["blue", "green", "purple", "orange", "red", "yellow"];
@@ -99,6 +118,23 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           return { workspaces: reordered, activeWorkspaceId: id };
         }),
 
+      addRepo: (id, path) =>
+        set((state) => ({
+          workspaces: state.workspaces.map((w) =>
+            w.id === id && !projectRepos(w).some((repo) => isSameFolder(repo, path))
+              ? { ...w, extraRepos: [...(w.extraRepos ?? []), path] }
+              : w
+          ),
+        })),
+
+      removeRepo: (id, path) =>
+        set((state) => ({
+          workspaces: state.workspaces.map((w) => {
+            const [main, ...extraRepos] = projectRepos(w).filter((repo) => !isSameFolder(repo, path));
+            return w.id === id && main ? { ...w, path: main, extraRepos } : w;
+          }),
+        })),
+
       updateWorkspace: (id, patch) =>
         set((state) => ({
           workspaces: state.workspaces.map((w) =>
@@ -109,6 +145,13 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
     {
       name: "code-bar-workspaces",
       storage: createJSONStorage(() => mirroredPersistStorage),
+      onRehydrateStorage: () => (state) => {
+        if (!state) return;
+        // 旧版本在 Windows 上把整条路径当成了默认名称
+        state.workspaces = state.workspaces.map((w) =>
+          w.name === w.path ? { ...w, name: pathBasename(w.path) } : w
+        );
+      },
     }
   )
 );

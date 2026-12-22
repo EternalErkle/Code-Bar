@@ -1,831 +1,346 @@
-use std::path::PathBuf;
+//! The single application window: creation, showing, closing and folder picking.
 
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
-use crate::state::PopupVisible;
-use crate::util::background_command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-macro_rules! popup_log {
-    ($($arg:tt)*) => {{
-        if std::env::var_os("CODE_BAR_POPUP_LOG").is_some() {
-            eprintln!($($arg)*);
-        }
-    }};
+/// Historical label. Capabilities and saved state refer to it, so it stays.
+pub const MAIN_WINDOW: &str = "popup";
+
+/// Passed by the "start with Windows" entry so login does not throw a window at the user.
+pub const START_MINIMIZED_ARG: &str = "--minimized";
+
+const DEFAULT_SIZE: (f64, f64) = (1180.0, 760.0);
+const MIN_SIZE: (f64, f64) = (760.0, 480.0);
+
+/// The window is revealed once the UI has painted, or after this delay if it never reports in.
+const REVEAL_FALLBACK: Duration = Duration::from_secs(3);
+
+/// How much of the window's top strip must be on a monitor for the user to be able to grab it.
+const MIN_GRAB_WIDTH: i64 = 120;
+const TITLE_STRIP_HEIGHT: i64 = 32;
+
+pub const fn saved_state_flags() -> StateFlags {
+    StateFlags::SIZE
+        .union(StateFlags::POSITION)
+        .union(StateFlags::MAXIMIZED)
 }
 
-// ── Popup 位置 / 尺寸持久化 ──────────────────────────────────────
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PopupBounds {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-fn bounds_file(app: &tauri::AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|d| d.join("popup_bounds.json"))
-}
-
-pub fn load_bounds(app: &tauri::AppHandle) -> Option<PopupBounds> {
-    let path = bounds_file(app)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-fn save_bounds_to_file(app: &tauri::AppHandle, bounds: &PopupBounds) {
-    if let Some(path) = bounds_file(app) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(bounds) {
-            let _ = std::fs::write(&path, json);
-        }
-    }
-}
-
-// ── Tauri 命令：bounds 持久化 ─────────────────────────────────
-
-/// 保存浮窗位置与大小（仅在基础状态/非展开时由前端调用）
-/// 收起动画保护期（600ms）内调用时静默忽略，防止动画触发的 onResized 误写盘。
-#[tauri::command]
-pub fn save_popup_bounds(app: tauri::AppHandle, x: f64, y: f64, width: f64, height: f64) {
-    // 收起保护期内拒绝写盘
-    if app.state::<crate::state::RestoringLock>().is_locked() {
-        popup_log!("[popup] save_popup_bounds ignored (restoring lock active)");
-        return;
-    }
-    let bounds = PopupBounds {
-        x,
-        y,
-        width,
-        height,
-    };
-    save_bounds_to_file(&app, &bounds);
-    popup_log!("[popup] bounds saved => x={x} y={y} w={width} h={height}");
-}
-
-/// 读取已保存的浮窗位置与大小（没有则返回 null）
-#[tauri::command]
-pub fn load_popup_bounds(app: tauri::AppHandle) -> Option<PopupBounds> {
-    let b = load_bounds(&app);
-    popup_log!("[popup] bounds loaded => {:?}", b);
-    b
-}
-
-// ── 内部辅助：定位弹窗（优先使用记忆的位置，否则默认居中）─────
-
-/// 判断给定矩形（逻辑像素）是否与当前任一显示器有实质性重叠。
-/// 用于校验记忆坐标在显示器配置变化后（外接显示器拔掉、分辨率变化等）是否仍然有效。
-fn is_rect_on_screen(win: &tauri::WebviewWindow, x: f64, y: f64, w: f64, h: f64) -> bool {
-    let monitors = win.available_monitors().unwrap_or_default();
-    monitors.iter().any(|m| {
-        let ms = m.scale_factor();
-        let mx = m.position().x as f64 / ms;
-        let my = m.position().y as f64 / ms;
-        let mw = m.size().width as f64 / ms;
-        let mh = m.size().height as f64 / ms;
-        // 至少 40 逻辑像素落在显示器可见区域内，才算"在屏幕上"
-        x + w > mx + 40.0 && x < mx + mw - 40.0 && y + h > my + 40.0 && y < my + mh - 40.0
-    })
-}
-
-/// 将窗口置于主显示器居中位置（不依赖磁盘记忆）。
-fn center_popup(win: &tauri::WebviewWindow) {
-    let monitor_opt = win
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| win.available_monitors().ok()?.into_iter().next());
-
-    if let Some(monitor) = monitor_opt {
-        let scale = monitor.scale_factor();
-        let screen_x = monitor.position().x as f64 / scale;
-        let screen_y = monitor.position().y as f64 / scale;
-        let screen_w = monitor.size().width as f64 / scale;
-        let screen_h = monitor.size().height as f64 / scale;
-        let win_size = win
-            .outer_size()
-            .map(|size| size.to_logical::<f64>(scale))
-            .unwrap_or(tauri::LogicalSize {
-                width: 700.0,
-                height: 600.0,
-            });
-        let x = screen_x + (screen_w - win_size.width) * 0.5;
-        let y = screen_y + (screen_h - win_size.height) * 0.5;
-        popup_log!(
-            "[popup] default position => x={x} y={y} screen=({screen_x},{screen_y},{screen_w},{screen_h}) scale={scale}"
-        );
-        let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+pub fn saved_state_filename() -> &'static str {
+    if cfg!(debug_assertions) {
+        ".window-state-dev.json"
     } else {
-        popup_log!("[popup] WARNING: no monitor found, using fallback centered position");
-        let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-            x: 200.0,
-            y: 120.0,
-        }));
+        ".window-state.json"
     }
 }
 
-pub fn position_popup(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
-    if let Some(bounds) = load_bounds(app) {
-        if is_rect_on_screen(win, bounds.x, bounds.y, bounds.width, bounds.height) {
-            let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-                x: bounds.x,
-                y: bounds.y,
-            }));
-            let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                width: bounds.width,
-                height: bounds.height,
-            }));
-            popup_log!("[popup] restored bounds => {:?}", bounds);
-            return;
+#[derive(Default)]
+pub struct WindowPrefs {
+    keep_in_tray: AtomicBool,
+    revealed: AtomicBool,
+}
+
+// ── Creation ──────────────────────────────────────────────────────
+
+pub fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let is_macos = cfg!(target_os = "macos");
+    let win = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
+        .title("Code Bar")
+        .inner_size(DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+        .min_inner_size(MIN_SIZE.0, MIN_SIZE.1)
+        .center()
+        .decorations(false)
+        // macOS draws its own rounded, translucent shell. Elsewhere the native frame is square.
+        .transparent(is_macos)
+        .shadow(!is_macos)
+        .resizable(true)
+        .visible(false)
+        .build()?;
+
+    #[cfg(target_os = "macos")]
+    configure_ns_window(&win);
+
+    let handle = app.clone();
+    win.on_window_event(move |event| match event {
+        // The title bar button, Alt+F4 and the taskbar menu all arrive here.
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let keep = handle
+                .state::<WindowPrefs>()
+                .keep_in_tray
+                .load(Ordering::Relaxed);
+            if cfg!(target_os = "macos") || keep {
+                hide_main(&handle);
+            } else {
+                crate::quit::request_quit(&handle);
+            }
         }
-        popup_log!("[popup] saved bounds off current screens, discarding => {:?}", bounds);
-    }
+        tauri::WindowEvent::Focused(true) => crate::attention::clear(&handle),
+        _ => {}
+    });
 
-    // 没有记忆，或记忆坐标已不在任何显示器范围内：默认居中
-    center_popup(win);
+    Ok(win)
 }
-
-/// 显示前校验窗口是否仍在可见显示器范围内。
-///
-/// show_popup 平时不会重新定位（隐藏期间位置不变，直接原地显示即可），
-/// 但如果应用在窗口隐藏期间显示器配置发生变化（外接显示器拔掉、分辨率
-/// 变化等），记忆坐标就会指向一块已经不存在的屏幕区域：窗口状态变为
-/// visible，用户却在任何显示器上都看不到它，表现为"点击托盘图标没反应"。
-fn ensure_on_screen(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
-    let scale = win.scale_factor().unwrap_or(1.0);
-    let pos = match win.outer_position() {
-        Ok(p) => p.to_logical::<f64>(scale),
-        Err(_) => return,
-    };
-    let size = win
-        .outer_size()
-        .map(|s| s.to_logical::<f64>(scale))
-        .unwrap_or(tauri::LogicalSize {
-            width: 700.0,
-            height: 600.0,
-        });
-
-    if is_rect_on_screen(win, pos.x, pos.y, size.width, size.height) {
-        return;
-    }
-
-    popup_log!(
-        "[popup] window off-screen at ({},{}) size {}x{}, recentring",
-        pos.x,
-        pos.y,
-        size.width,
-        size.height
-    );
-    center_popup(win);
-    if let Ok(new_pos) = win.outer_position() {
-        let logical = new_pos.to_logical::<f64>(scale);
-        save_bounds_to_file(
-            app,
-            &PopupBounds {
-                x: logical.x,
-                y: logical.y,
-                width: size.width,
-                height: size.height,
-            },
-        );
-    }
-}
-
-// ── macOS 专属：设置 NSWindow 属性 ───────────────────────────────
 
 #[cfg(target_os = "macos")]
-pub fn setup_popup_window(win: &tauri::WebviewWindow) {
+fn configure_ns_window(win: &tauri::WebviewWindow) {
     use cocoa::base::NO;
     use objc::{class, msg_send, sel, sel_impl};
+    let Ok(ptr) = win.ns_window() else { return };
     unsafe {
-        let ns_window = win.ns_window().expect("ns_window") as cocoa::base::id;
+        let ns_window = ptr as cocoa::base::id;
         let _: () = msg_send![ns_window, setOpaque: NO];
         let clear: cocoa::base::id = msg_send![class!(NSColor), clearColor];
         let _: () = msg_send![ns_window, setBackgroundColor: clear];
-
-        // 使用普通窗口层级，避免像 Spotlight / Raycast 那样浮在其他应用之上。
-        // NSNormalWindowLevel = 0
-        let _: () = msg_send![ns_window, setLevel: 0_i64];
-
-        // hidesOnDeactivate = false：切换应用时弹窗不消失
         let _: () = msg_send![ns_window, setHidesOnDeactivate: NO];
     }
 }
 
-// ── macOS 原生窗口动画 ────────────────────────────────────────────
-//
-// 使用 NSAnimationContext + [[window animator] setFrame:display:]
-// 实现系统级弹性窗口动画（与 Spotlight、Raycast 同款）。
-//
-// 坐标系说明：
-//   macOS NSWindow/NSScreen 使用「左下角为原点、Y 轴向上」的坐标系。
-//   Tauri logical 坐标使用「左上角为原点、Y 轴向下」。
-//   转换公式：ns_y = screen_h - tauri_y - window_height
-//
-// 线程安全：
-//   NSAnimationContext 必须在主线程调用。
-//   我们将 NSWindow 指针以 usize 形式传入 run_on_main_thread 闭包（'static + Send）。
-//   因为 run_on_main_thread 保证在主线程执行，此时访问 NSWindow 是安全的。
-
-#[cfg(target_os = "macos")]
-unsafe fn do_animated_set_frame(
-    ns_window_ptr: usize,
-    target_x: f64,
-    target_y: f64,
-    target_w: f64,
-    target_h: f64,
-    screen_h: f64,
-    duration: f64,
-) {
-    use objc::{class, msg_send, sel, sel_impl};
-
-    let ns_window = ns_window_ptr as cocoa::base::id;
-
-    // NSRect 结构体（与 CoreGraphics CGRect 内存布局相同）
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSSize {
-        width: f64,
-        height: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRect {
-        origin: NSPoint,
-        size: NSSize,
-    }
-
-    // Tauri(左上角, Y↓) → macOS NSRect(左下角, Y↑)
-    let ns_x = target_x;
-    let ns_y = screen_h - target_y - target_h;
-
-    // ── 步骤 1：读取当前窗口 frame ──────────────────────────────────
-    // 获取当前窗口的宽高（macOS 坐标系）
-    let cur_frame: NSRect = msg_send![ns_window, frame];
-    let cur_w = cur_frame.size.width;
-    let cur_h = cur_frame.size.height;
-
-    // ── 步骤 2：瞬时把位置对齐到目标 origin（保持当前 size，display:NO 不重绘）──
-    //
-    // 关键思路：NSAnimationContext setFrame: 对 origin 和 size 同时做线性插值。
-    // 若动画的起始 origin == 终止 origin，则动画全程 origin 不变，只有 size 变化，
-    // 视觉效果是"窗口原地扩展/收缩"，无任何平移感。
-    //
-    // 做法：
-    //   1. 瞬时 setFrame 到 (target_origin, cur_size)，display:NO 不触发重绘
-    //      → 窗口内存位置已到目标 origin，但屏幕上还显示原来的像素
-    //   2. 动画 setFrame 到 (target_origin, target_size)
-    //      → origin 起止相同，动画中 origin = 常数，只有 size 在插值
-    //      → 用户看到的是"从当前 size 平滑扩展到目标 size，位置不动"
-    let pre_frame = NSRect {
-        origin: NSPoint { x: ns_x, y: ns_y }, // ← 与动画终点相同的 origin
-        size: NSSize {
-            width: cur_w,
-            height: cur_h,
-        },
-    };
-    // display:NO → 仅更新内部 frame，不重绘屏幕，用户看不到这次跳变
-    let _: () = msg_send![ns_window, setFrame: pre_frame display: cocoa::base::NO];
-
-    // ── 步骤 3：动画 frame 到目标（origin 不变，只有 size 变化）────
-    let target_frame = NSRect {
-        origin: NSPoint { x: ns_x, y: ns_y },
-        size: NSSize {
-            width: target_w,
-            height: target_h,
-        },
-    };
-
-    let ctx_class = class!(NSAnimationContext);
-    let _: () = msg_send![ctx_class, beginGrouping];
-    let ctx: cocoa::base::id = msg_send![ctx_class, currentContext];
-    let _: () = msg_send![ctx, setDuration: duration];
-
-    let animator: cocoa::base::id = msg_send![ns_window, animator];
-    let _: () = msg_send![animator, setFrame: target_frame display: cocoa::base::YES];
-
-    let _: () = msg_send![ctx_class, endGrouping];
-
-    popup_log!(
-        "[popup] center-expand → tauri({target_x:.0},{target_y:.0}) \
-         ns_origin=({ns_x:.0},{ns_y:.0}) size={target_w:.0}×{target_h:.0} \
-         cur={cur_w:.0}×{cur_h:.0} dur={duration}"
-    );
+/// Creates the window hidden and guarantees that it appears even if the UI never loads.
+pub fn open_at_startup(app: &tauri::AppHandle) -> tauri::Result<()> {
+    create_main_window(app)?;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(REVEAL_FALLBACK);
+        reveal_once(&handle);
+    });
+    Ok(())
 }
 
-// ── 显示 / 隐藏 / 切换弹窗 ────────────────────────────────────────
-
-pub fn show_popup(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
-    // 注意：这里不调用完整的 position_popup（不强制改变位置）。
-    // 窗口隐藏时位置通常不会改变，下次 show 时原地显示即可。
-    // 但仍需校验记忆坐标在隐藏期间是否因显示器配置变化而失效。
-    ensure_on_screen(app, win);
-    let _ = win.show();
-
-    #[cfg(target_os = "macos")]
-    unsafe {
-        use cocoa::base::nil;
-        use objc::{msg_send, sel, sel_impl};
-        let ns_window = win.ns_window().expect("ns_window") as cocoa::base::id;
-        let _: () = msg_send![ns_window, makeKeyAndOrderFront: nil];
-    }
-    #[cfg(not(target_os = "macos"))]
+fn reveal_once(app: &tauri::AppHandle) {
+    if app
+        .state::<WindowPrefs>()
+        .revealed
+        .swap(true, Ordering::SeqCst)
     {
-        let _ = win.set_focus();
+        return;
     }
-
-    app.state::<PopupVisible>().set(true);
-    let _ = win.emit("popup-shown", ());
-    popup_log!("[popup] shown");
-}
-
-pub fn toggle_popup(app: &tauri::AppHandle) {
-    popup_log!("[popup] toggle_popup called");
-
-    if let Some(win) = app.get_webview_window("popup") {
-        let really_visible = win.is_visible().unwrap_or(false);
-        let state_visible = app.state::<PopupVisible>().get();
-        let is_visible = really_visible || state_visible;
-        popup_log!(
-            "[popup] window exists, really_visible={really_visible} state_visible={state_visible}"
-        );
-
-        if is_visible {
-            popup_log!("[popup] hiding");
-            app.state::<PopupVisible>().set(false);
-            let _ = win.hide();
-        } else {
-            popup_log!("[popup] showing via show_popup_only");
-            show_popup_only(app.clone());
-        }
-    } else {
-        popup_log!("[popup] window not found, creating");
-        create_popup(app);
-    }
-}
-
-/// 仅显示并置前窗口，不发 popup-focused（不会触发展开 session）。
-pub fn show_popup_only(app: tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("popup") {
-        show_popup(&app, &win);
-    } else {
-        create_popup(&app);
-    }
-}
-
-fn create_popup(app: &tauri::AppHandle) {
-    let (default_w, default_h) = load_bounds(app)
-        .map(|b| (b.width, b.height))
-        .unwrap_or((700.0, 600.0));
-
-    // 这里曾经是 expect：创建窗口失败（显示器热插拔、GPU 进程重启等）会直接终止进程。
-    // 托盘应用应当保持存活，下一次点击托盘可以再试一次。
-    let win = match WebviewWindowBuilder::new(app, "popup", WebviewUrl::App("index.html".into()))
-        .title("")
-        .inner_size(default_w, default_h)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(false)
-        .shadow(false)
-        .resizable(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .build()
-    {
-        Ok(win) => win,
-        Err(e) => {
-            eprintln!("[popup] 创建窗口失败: {e}");
+    if std::env::args().any(|arg| arg == START_MINIMIZED_ARG) {
+        if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
+            // Minimizing a window that was never shown would leave it off the taskbar.
+            let _ = win.show();
+            let _ = win.minimize();
             return;
         }
-    };
-
-    #[cfg(target_os = "macos")]
-    setup_popup_window(&win);
-
-    // 关闭按钮 / Alt+F4：隐藏而不是销毁，销毁唯一窗口会连带结束进程。
-    {
-        let close_handle = app.clone();
-        win.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if let Some(win) = close_handle.get_webview_window("popup") {
-                    let _ = win.hide();
-                }
-                close_handle.state::<PopupVisible>().set(false);
-            }
-        });
     }
-
-    position_popup(app, &win);
-    show_popup(app, &win);
+    show_main(app);
 }
 
-// ── Tauri Commands ────────────────────────────────────────────────
+// ── Show / hide ───────────────────────────────────────────────────
 
-/// 隐藏弹窗
-#[tauri::command]
-pub fn close_popup(app: tauri::AppHandle, window: tauri::WebviewWindow) {
-    app.state::<PopupVisible>().set(false);
-    let _ = window.hide();
+/// Brings the window to the front from any state: hidden, minimized or off-screen.
+pub fn show_main(app: &tauri::AppHandle) {
+    app.state::<WindowPrefs>()
+        .revealed
+        .store(true, Ordering::SeqCst);
+
+    let win = match app.get_webview_window(MAIN_WINDOW) {
+        Some(win) => win,
+        None => match create_main_window(app) {
+            Ok(win) => win,
+            Err(e) => {
+                eprintln!("[window] failed to create window: {e}");
+                return;
+            }
+        },
+    };
+
+    if win.is_minimized().unwrap_or(false) {
+        restore_from_taskbar(&win);
+    }
+    ensure_on_screen(&win);
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+/// `unminimize` in tao 0.34 maximizes and then restores, so a maximized window would come
+/// back at normal size. `SW_RESTORE` alone returns to whichever state came before.
+fn restore_from_taskbar(win: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE};
+        unsafe { ShowWindow(hwnd.0 as _, SW_RESTORE) };
+    }
+    #[cfg(not(windows))]
+    let _ = win.unminimize();
+}
+
+fn hide_main(app: &tauri::AppHandle) {
+    let _ = app.save_window_state(saved_state_flags());
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = win.hide();
+    }
 }
 
 #[derive(Clone, serde::Serialize)]
-struct PopupFocusedPayload {
-    session_id: Option<String>,
+struct SessionFocusPayload {
+    session_id: String,
 }
 
-/// 激活并显示弹窗（统一入口）。
-///
-/// 与 toggle_popup / show_popup 不同：
-/// - 不发射 "popup-shown"（那个事件会让前端 setExpandedSession(null) 收起 terminal）
-/// - 发射 "popup-focused"（携带可选 session_id）
-/// - 无论当前窗口是否可见，都强制置于前台
-#[tauri::command]
-pub fn focus_popup(app: tauri::AppHandle, session_id: Option<String>) {
-    // 通知点击唤起时，先清掉旧的展开前快照，避免收起时恢复到过期的小窗尺寸。
-    app.state::<crate::state::PreExpandPos>().clear();
-
-    if let Some(win) = app.get_webview_window("popup") {
-        ensure_on_screen(&app, &win);
-        let _ = win.show();
-
-        #[cfg(target_os = "macos")]
-        unsafe {
-            use cocoa::base::nil;
-            use objc::{msg_send, sel, sel_impl};
-            let ns_window = win.ns_window().expect("ns_window") as cocoa::base::id;
-            let _: () = msg_send![ns_window, makeKeyAndOrderFront: nil];
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = win.set_focus();
-        }
-
-        app.state::<PopupVisible>().set(true);
-        let _ = win.emit("popup-focused", PopupFocusedPayload { session_id });
-        popup_log!("[popup] focused via notification click");
-    } else {
-        create_popup(&app);
-        if let Some(win) = app.get_webview_window("popup") {
-            let _ = win.emit("popup-focused", PopupFocusedPayload { session_id });
-        }
+/// Shows the window and asks the UI to open one session (notification or tray click).
+pub fn show_session(app: &tauri::AppHandle, session_id: Option<String>) {
+    show_main(app);
+    if let Some(session_id) = session_id {
+        let _ = app.emit("session-focus-requested", SessionFocusPayload { session_id });
     }
 }
 
-// ── 展开位置计算 ──────────────────────────────────────────────────
-//
-// 策略：以当前小窗口「中心」为基准，向四周等量扩展（原地放大）。
-// 空间不足时，以最小位移将展开后的大窗口推回屏幕内。
-//
-// 这样在绝大多数情况下小窗口完全不移位，展开像"从内部长出来"。
-// 只有真正贴近屏幕边缘且空间不够时，才会发生整体平移。
-//
-// 收起时用同样的中心点逆推：以大窗口中心收缩回小窗口。
-// 大窗口中心 = 展开时的中心（若展开期间未拖动），故收起后位置天然还原。
+type Rect = (PhysicalPosition<i32>, PhysicalSize<u32>);
 
-/// 根据小窗口当前位置和目标展开尺寸，计算展开后大窗口的左上角坐标。
-///
-/// 参数：
-///   (orig_x, orig_y, orig_w, orig_h)  — 当前小窗口（逻辑像素）
-///   (exp_w,  exp_h)                   — 展开后目标尺寸
-///   (screen_x, screen_y, screen_w, screen_h) — 显示器可用区域（逻辑像素）
-///
-/// 返回 (new_x, new_y)：展开后大窗口的左上角坐标
-fn calc_expand_pos(
-    orig_x: f64,
-    orig_y: f64,
-    orig_w: f64,
-    orig_h: f64,
-    exp_w: f64,
-    exp_h: f64,
-    screen_x: f64,
-    screen_y: f64,
-    screen_w: f64,
-    screen_h: f64,
-) -> (f64, f64) {
-    // 小窗口中心
-    let cx = orig_x + orig_w * 0.5;
-    let cy = orig_y + orig_h * 0.5;
-
-    // 理想展开：以中心为基准，大窗口居中
-    let ideal_x = cx - exp_w * 0.5;
-    let ideal_y = cy - exp_h * 0.5;
-
-    // 屏幕有效区域（macOS 顶部 28px 为菜单栏）
-    let safe_top = screen_y + 28.0;
-    let safe_left = screen_x;
-    let safe_right = screen_x + screen_w;
-    let safe_bottom = screen_y + screen_h;
-
-    // 边界修正：超出哪边就往反方向推，取最小位移
-    let mut x = ideal_x;
-    let mut y = ideal_y;
-
-    // 右边溢出 → 向左推
-    if x + exp_w > safe_right {
-        x = safe_right - exp_w;
-    }
-    // 左边溢出 → 向右推
-    if x < safe_left {
-        x = safe_left;
-    }
-    // 下边溢出 → 向上推
-    if y + exp_h > safe_bottom {
-        y = safe_bottom - exp_h;
-    }
-    // 上边溢出（含菜单栏）→ 向下推
-    if y < safe_top {
-        y = safe_top;
-    }
-
-    popup_log!(
-        "[popup] expand center=({cx:.0},{cy:.0}) ideal=({ideal_x:.0},{ideal_y:.0}) \
-         clamped=({x:.0},{y:.0}) size={exp_w:.0}×{exp_h:.0}"
-    );
-
-    (x, y)
+/// Whether enough of the title strip is on some monitor to drag the window back.
+/// Physical pixels throughout: logical coordinates of monitors with different
+/// scale factors do not share one space.
+fn is_reachable((pos, size): Rect, monitors: &[Rect]) -> bool {
+    let (left, top) = (i64::from(pos.x), i64::from(pos.y));
+    let right = left + i64::from(size.width);
+    let needed = MIN_GRAB_WIDTH.min(i64::from(size.width));
+    monitors.iter().any(|(m_pos, m_size)| {
+        let (m_left, m_top) = (i64::from(m_pos.x), i64::from(m_pos.y));
+        let m_right = m_left + i64::from(m_size.width);
+        let m_bottom = m_top + i64::from(m_size.height);
+        let visible_width = right.min(m_right) - left.max(m_left);
+        visible_width >= needed && top + TITLE_STRIP_HEIGHT > m_top && top + TITLE_STRIP_HEIGHT <= m_bottom
+    })
 }
 
-/// 封装动画/瞬时调整的公共逻辑，避免重复代码
-fn apply_window_frame(
-    window: &tauri::WebviewWindow,
-    new_x: f64,
-    new_y: f64,
-    new_w: f64,
-    new_h: f64,
-    _screen_h: f64,
-    _duration: f64,
-) {
-    // ── macOS：NSAnimationContext 原生动画 ──────────────────────────
-    #[cfg(target_os = "macos")]
-    {
-        let ns_window_ptr: usize = match window.ns_window() {
-            Ok(ptr) => ptr as usize,
-            Err(_) => {
-                // ns_window 获取失败，降级为瞬时调整
-                let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-                    x: new_x,
-                    y: new_y,
-                }));
-                let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                    width: new_w,
-                    height: new_h,
-                }));
-                return;
-            }
-        };
-        let _ = window.run_on_main_thread(move || {
-            unsafe {
-                do_animated_set_frame(
-                    ns_window_ptr,
-                    new_x,
-                    new_y,
-                    new_w,
-                    new_h,
-                    _screen_h,
-                    _duration,
-                )
-            };
-        });
+/// A monitor may have been unplugged since the position was saved or the window hidden.
+fn ensure_on_screen(win: &tauri::WebviewWindow) {
+    if win.is_maximized().unwrap_or(false) {
+        return;
     }
-
-    // ── 非 macOS：瞬时调整 ─────────────────────────────────────────
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-            x: new_x,
-            y: new_y,
-        }));
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: new_w,
-            height: new_h,
-        }));
-    }
-}
-
-/// 展开终端面板。
-///
-/// 默认以小窗口中心为基准向四周等量扩展（小窗口原地不动，PTY 从内部长出）。
-/// 仅在展开后会超出屏幕边界时，才以最小位移整体平移使其完全可见。
-///
-/// macOS 使用 NSAnimationContext 原生动画（0.22s ease）；其他平台瞬时调整。
-/// 不写盘——展开是临时状态，收起后恢复磁盘记忆的基础尺寸。
-#[tauri::command]
-pub fn resize_popup_full(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    width: f64,
-    height: f64,
-) {
-    let scale = window.scale_factor().unwrap_or(1.0);
-
-    // 当前窗口位置和尺寸（逻辑像素）
-    let (orig_x, orig_y) = match window.outer_position() {
-        Ok(p) => (p.x as f64 / scale, p.y as f64 / scale),
-        Err(_) => {
-            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
-            return;
-        }
+    let (Ok(pos), Ok(size), Ok(monitors)) =
+        (win.outer_position(), win.outer_size(), win.available_monitors())
+    else {
+        return;
     };
-    let (orig_w, orig_h) = window
-        .outer_size()
-        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
-        .unwrap_or((700.0, 600.0));
+    let rects: Vec<Rect> = monitors.iter().map(|m| (*m.position(), *m.size())).collect();
+    if rects.is_empty() || is_reachable((pos, size), &rects) {
+        return;
+    }
 
-    // ★ 展开前把小窗口位置快照存入内存缓存，收起时精确还原
-    app.state::<crate::state::PreExpandPos>()
-        .set(crate::state::Bounds4 {
-            x: orig_x,
-            y: orig_y,
-            w: orig_w,
-            h: orig_h,
-        });
-
-    // 获取显示器信息
-    let monitor_opt = window
-        .current_monitor()
+    let target = win
+        .primary_monitor()
         .ok()
         .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let monitor = match monitor_opt {
-        Some(m) => m,
-        None => {
-            // 无显示器信息，降级：原地展开，不做边界检测
-            let cx = orig_x + orig_w * 0.5;
-            let cy = orig_y + orig_h * 0.5;
-            let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-                x: cx - width * 0.5,
-                y: cy - height * 0.5,
-            }));
-            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
-            return;
+        .map(|m| (*m.position(), *m.size()))
+        .unwrap_or(rects[0]);
+    let _ = win.set_position(centered(size, target));
+}
+
+fn centered(size: PhysicalSize<u32>, (m_pos, m_size): Rect) -> PhysicalPosition<i32> {
+    let offset = |outer: u32, inner: u32| (outer.saturating_sub(inner) / 2) as i32;
+    PhysicalPosition::new(
+        m_pos.x + offset(m_size.width, size.width),
+        m_pos.y + offset(m_size.height, size.height),
+    )
+}
+
+// ── Commands ──────────────────────────────────────────────────────
+
+/// The UI has painted its first frame.
+#[tauri::command]
+pub fn window_ready(app: tauri::AppHandle) {
+    reveal_once(&app);
+}
+
+#[tauri::command]
+pub fn show_main_window(app: tauri::AppHandle) {
+    show_main(&app);
+}
+
+#[tauri::command]
+pub fn set_keep_in_tray(enabled: bool, prefs: tauri::State<'_, WindowPrefs>) {
+    prefs.keep_in_tray.store(enabled, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn get_start_with_system(app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_start_with_system(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let manager = app.autolaunch();
+    // Disabling an entry that does not exist is an error in the underlying crate.
+    if enabled != manager.is_enabled().map_err(|e| e.to_string())? {
+        if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
         }
-    };
-    let ms = monitor.scale_factor();
-    let screen_x = monitor.position().x as f64 / ms;
-    let screen_y = monitor.position().y as f64 / ms;
-    let screen_w = monitor.size().width as f64 / ms;
-    let screen_h = monitor.size().height as f64 / ms;
-
-    let (new_x, new_y) = calc_expand_pos(
-        orig_x, orig_y, orig_w, orig_h, width, height, screen_x, screen_y, screen_w, screen_h,
-    );
-
-    apply_window_frame(&window, new_x, new_y, width, height, screen_h, 0.18);
-}
-
-/// 终端面板收起后，将窗口恢复到展开前的精确位置和尺寸。
-///
-/// 策略（优先级降序）：
-///   1. 内存缓存（PreExpandPos）：展开时快照的小窗口坐标，最精确，与碰撞检测完全兼容。
-///   2. 磁盘记忆（popup_bounds.json）：冷启动/异常时的兜底。
-///   3. 默认值 700×600。
-///
-/// 采用上一个 commit 的直接赋值方式（set_position + set_size），
-/// 不使用 NSAnimationContext，避免坐标系转换引入偏差。
-/// 同时加 RestoringLock 防止收起期间的 onResized 误写盘。
-#[tauri::command]
-pub fn restore_popup_bounds(app: tauri::AppHandle, window: tauri::WebviewWindow) {
-    // ★ 立即加锁：阻止接下来 600ms 内前端 onResized 误写盘
-    app.state::<crate::state::RestoringLock>().arm();
-
-    // ── 确定目标位置和尺寸（优先缓存，其次磁盘，最后默认）────────
-    let (x, y, w, h) = if let Some(snap) = app.state::<crate::state::PreExpandPos>().take() {
-        // ★ 最精确：展开前的精确快照
-        popup_log!(
-            "[popup] restore: cache hit ({:.0},{:.0}) {:.0}×{:.0}",
-            snap.x, snap.y, snap.w, snap.h
-        );
-        (snap.x, snap.y, snap.w, snap.h)
-    } else if let Some(disk) = load_bounds(&app) {
-        // 磁盘兜底
-        popup_log!(
-            "[popup] restore: disk fallback ({:.0},{:.0}) {:.0}×{:.0}",
-            disk.x, disk.y, disk.width, disk.height
-        );
-        (disk.x, disk.y, disk.width, disk.height)
-    } else {
-        // 默认值（首次运行，无任何记忆）
-        popup_log!("[popup] restore: using defaults");
-        return; // 没有位置记忆时什么都不做，窗口停在原处
-    };
-
-    // ── 直接 set_position + set_size（参照上一个 commit，简单可靠）──
-    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-        width: w,
-        height: h,
-    }));
-    let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
-
-    popup_log!("[popup] restore done => ({x:.0},{y:.0}) {w:.0}×{h:.0}");
-}
-
-/// （兼容旧调用）调整弹窗高度，保持当前宽度和位置，同时写盘持久化。
-#[tauri::command]
-pub fn resize_popup(app: tauri::AppHandle, window: tauri::WebviewWindow, height: f64) {
-    let h = height.clamp(200.0, 1600.0);
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let cur_size = window
-        .inner_size()
-        .map(|s| s.to_logical::<f64>(scale))
-        .unwrap_or(tauri::LogicalSize {
-            width: 700.0,
-            height: h,
-        });
-    let w = cur_size.width.max(300.0);
-    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-        width: w,
-        height: h,
-    }));
-    if let Ok(pos) = window.outer_position() {
-        save_bounds_to_file(
-            &app,
-            &PopupBounds {
-                x: pos.x as f64 / scale,
-                y: pos.y as f64 / scale,
-                width: w,
-                height: h,
-            },
-        );
+        .map_err(|e| e.to_string())?;
     }
+    manager.is_enabled().map_err(|e| e.to_string())
 }
 
-/// 调用平台原生文件夹选择对话框
-///
-/// 同步命令会在主线程执行并冻结窗口，因此改为异步并放到阻塞线程池。
+/// Native folder dialog. Returns an empty string when the user cancels.
 #[tauri::command]
-pub async fn pick_folder() -> String {
-    tauri::async_runtime::spawn_blocking(pick_folder_blocking)
+pub async fn pick_folder(app: tauri::AppHandle, window: tauri::WebviewWindow) -> String {
+    use tauri_plugin_dialog::DialogExt;
+
+    let title = crate::i18n::translate(
+        crate::i18n::current_locale(&app.state::<crate::i18n::LocaleState>()),
+        "dialog.pick_folder",
+        &[],
+    );
+    let dialog = app.dialog().file().set_parent(&window).set_title(title);
+    tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_folder())
         .await
+        .ok()
+        .flatten()
+        .and_then(|picked| picked.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-fn pick_folder_blocking() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let script = r#"
-            set folderPath to POSIX path of (choose folder with prompt "选择工作目录")
-            return folderPath
-        "#;
-        let output = background_command("osascript")
-            .arg("-e")
-            .arg(script)
-            .output();
-        return match output {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .trim_end_matches('/')
-                .to_string(),
-            _ => String::new(),
-        };
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
+        (PhysicalPosition::new(x, y), PhysicalSize::new(w, h))
     }
 
-    #[cfg(windows)]
-    {
-        let script = r#"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Windows.Forms
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = "选择工作目录"
-$dialog.ShowNewFolderButton = $true
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.ShowInTaskbar = $false
-$owner.Opacity = 0
-$owner.Show()
-$result = $dialog.ShowDialog($owner)
-$owner.Close()
-$owner.Dispose()
-if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-  [Console]::Write($dialog.SelectedPath)
-}
-"#;
-        let output = background_command("powershell.exe")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output();
-        return match output {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-            _ => String::new(),
-        };
+    #[test]
+    fn window_on_a_monitor_is_reachable() {
+        let monitors = [rect(0, 0, 1920, 1080), rect(1920, 0, 2560, 1440)];
+        assert!(is_reachable(rect(100, 100, 1000, 700), &monitors));
+        assert!(is_reachable(rect(2500, 200, 1000, 700), &monitors));
+        // Spanning both monitors.
+        assert!(is_reachable(rect(1500, 100, 1000, 700), &monitors));
     }
 
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-        String::new()
+    #[test]
+    fn window_left_on_an_unplugged_monitor_is_not_reachable() {
+        let monitors = [rect(0, 0, 1920, 1080)];
+        assert!(!is_reachable(rect(2500, 200, 1000, 700), &monitors));
+        assert!(!is_reachable(rect(-1500, 200, 1000, 700), &monitors));
+    }
+
+    #[test]
+    fn hidden_title_strip_is_not_reachable() {
+        let monitors = [rect(0, 0, 1920, 1080)];
+        // Only the bottom of the window is visible.
+        assert!(!is_reachable(rect(100, -600, 1000, 700), &monitors));
+        // Title strip below the bottom edge.
+        assert!(!is_reachable(rect(100, 1070, 1000, 700), &monitors));
+        // Only a sliver at the right edge.
+        assert!(!is_reachable(rect(1880, 100, 1000, 700), &monitors));
+    }
+
+    #[test]
+    fn centering_never_starts_above_an_undersized_monitor() {
+        assert_eq!(
+            centered(PhysicalSize::new(800, 600), rect(100, 50, 1000, 800)),
+            PhysicalPosition::new(200, 150)
+        );
+        assert_eq!(
+            centered(PhysicalSize::new(3000, 2000), rect(100, 50, 1000, 800)),
+            PhysicalPosition::new(100, 50)
+        );
     }
 }

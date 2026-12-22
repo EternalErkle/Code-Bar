@@ -64,7 +64,7 @@ Code Bar 把每个任务放进独立 session 和 git worktree，让你能并行�
 
 ## 工作方式
 
-1. 添加一个或多个工作区。
+1. 添加一个或多个项目。
 2. 创建 session，并选择 Claude Code 或 Codex。
 3. 如果仓库支持，Code Bar 会为该 session 自动创建独立 git worktree。
 4. 启动 runner，在不离开应用的情况下查看终端输出、文件与 diff。
@@ -86,7 +86,7 @@ Code Bar 当前只支持这两个 runner：
 
 如果本机缺少对应 CLI，Code Bar 可以直接打开一键安装终端。
 
-### 第三步：添加工作区并启动 session
+### 第三步：添加项目并启动 session
 
 打开你的仓库，创建一个 session，让 Code Bar 为这个任务保持独立 worktree。
 
@@ -126,7 +126,7 @@ Code Bar 当前只支持这两个 runner：
 - 主题：light、dark、glass、system
 - 语言切换：system、English、简体中文、Arabic
 - 可配置右侧 widgets：terminal 与 usage 面板
-- 支持编辑器分组和 widgets 拖拽布局
+- 支持编辑器分组和可调整宽度的侧边面板
 
 ### Usage widgets
 
@@ -145,7 +145,7 @@ Code Bar 当前只支持这两个 runner：
 ## 支持平台
 
 - **macOS**：标准应用激活、菜单栏集成、原生通知，以及基于 Unix socket 的 hooks 流程
-- **Windows**：托盘式行为、Codex 集成的 PowerShell / notify 兼容，以及 `.cmd` / `.bat` PTY 处理
+- **Windows**：常规任务栏窗口（可选托盘常驻）、Codex 集成的 PowerShell / notify 兼容，以及 `.cmd` / `.bat` PTY 处理
 
 ## 从源码构建
 

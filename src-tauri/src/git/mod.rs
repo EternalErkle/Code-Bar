@@ -1,8 +1,11 @@
 pub mod actions;
 pub mod branch;
 pub mod conflict;
-pub mod content;
 pub mod diff;
+pub mod exec;
+pub mod history;
+pub mod message;
+pub mod remote;
 pub mod status;
 pub mod watch;
 pub mod worktree;

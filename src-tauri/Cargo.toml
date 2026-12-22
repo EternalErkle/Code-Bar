@@ -45,6 +45,9 @@ objc = "0.2"
 cocoa = "0.26"
 mac-notification-sys = "0.6"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7.2"
 windows-sys = { version = "0.60", features = [

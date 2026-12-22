@@ -12,7 +12,6 @@ mod notification;
 mod provider_sessions;
 mod pty;
 mod quit;
-mod runner;
 mod runtime_scope;
 mod session_files;
 mod session_lifecycle;
@@ -24,7 +23,7 @@ mod util;
 mod window;
 
 use state::{
-    GitWatcherMap, ProcessMap, PtyKillerMap, PtyMasterMap, PtySessionMetaMap, PtyWriterMap,
+    GitWatcherMap,
 };
 
 // ── macOS PATH 修复 ───────────────────────────────────────────────
@@ -75,6 +74,7 @@ pub fn run() {
     #[cfg(windows)]
     set_app_user_model_id(&context.config().identifier);
 
+    let ptys = pty::PtyRegistry::default();
     let builder = tauri::Builder::default();
     #[cfg(not(debug_assertions))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -100,19 +100,14 @@ pub fn run() {
                 .build(),
         )
         .manage(i18n::LocaleState::default())
-        .manage(ProcessMap::default())
-        .manage(PtyWriterMap::default())
-        .manage(PtyKillerMap::default())
-        .manage(PtyMasterMap::default())
-        .manage(PtySessionMetaMap::default())
+        .manage(ptys.processes.clone())
+        .manage(ptys.meta.clone())
+        .manage(ptys)
         .manage(GitWatcherMap::default())
         .manage(window::WindowPrefs::default())
         .manage(quit::QuitState::default())
         .manage(attention::AttentionState::default())
         .manage(tray::TraySessions::default());
-
-    #[cfg(windows)]
-    let builder = builder.manage(job_object::new_map());
 
     let builder = builder
         .setup(|app| {
@@ -162,11 +157,6 @@ pub fn run() {
             quit::acknowledge_quit,
             quit::finish_quit,
             // API Key 安全存储
-            // Runner（子进程模式）
-            runner::start_runner,
-            runner::stop_runner,
-            runner::start_claude_session,
-            runner::stop_claude_session,
             // CLI 检测
             cli_detect::check_cli,
             // Git diff
@@ -216,6 +206,7 @@ pub fn run() {
             pty::resize_pty,
             pty::stop_pty_session,
             pty::send_pty_query,
+            pty::save_pasted_image,
             // 通知 & Hooks
             hooks::send_notification,
             i18n::set_app_locale,

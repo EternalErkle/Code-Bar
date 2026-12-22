@@ -1,11 +1,9 @@
-import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { motion } from "framer-motion";
 import { useAppI18n } from "../i18n";
 import { useSessionStore } from "../store/sessionStore";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
-import { decodePtyChunk, ptyDataEvent } from "./PtyTerminal";
 import { SessionPromptComposer } from "./session/SessionPromptComposer";
 import { SessionRunnerSurface } from "./session/SessionRunnerSurface";
 import { useSessionRunnerController } from "../hooks/useSessionRunnerController";
@@ -44,187 +42,24 @@ function SessionDetailEmptyState({ message }: { message: ReactNode }) {
   );
 }
 
-interface InstallTerminalProps {
-  installId: string;
-  installCmd: string;
-  onFinished: () => void;
-}
-
-function InstallTerminal({ installId, installCmd, onFinished }: InstallTerminalProps) {
-  const { t } = useAppI18n();
-  const ptyFontSize = useSettingsStore((s) => s.settings.ptyFontSize);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const termRef = useRef<import("@xterm/xterm").Terminal | null>(null);
-  const fitRef = useRef<import("@xterm/addon-fit").FitAddon | null>(null);
-  const startedRef = useRef(false);
-  const isWindows = navigator.userAgent.toLowerCase().includes("windows");
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-    let term: import("@xterm/xterm").Terminal | undefined;
-    let fit: import("@xterm/addon-fit").FitAddon | undefined;
-    const listeners: Array<Promise<() => Promise<void> | void>> = [];
-    let cancelled = false;
-
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      const { Terminal } = await import("@xterm/xterm");
-      const { FitAddon } = await import("@xterm/addon-fit");
-      if (cancelled || !containerRef.current) return;
-
-      term = new Terminal({
-        theme: { background: "#0a0a0c", foreground: "#e2e8f0", cursor: "#60a5fa" },
-        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-        fontSize: ptyFontSize,
-        lineHeight: 1.4,
-        scrollback: 2000,
-        allowTransparency: true,
-        convertEol: true,
-      });
-      fit = new FitAddon();
-      term.loadAddon(fit);
-      term.open(containerRef.current);
-      fit.fit();
-      termRef.current = term;
-      fitRef.current = fit;
-
-      if (startedRef.current) return;
-      startedRef.current = true;
-
-      const cols = Math.max(term.cols, 40);
-      const rows = Math.max(term.rows, 10);
-
-      invoke("start_pty_session", {
-        sessionId: installId,
-        workdir: "~",
-        command: isWindows ? "cmd.exe" : "sh",
-        args: isWindows ? ["/d", "/c", installCmd] : ["-c", installCmd],
-        cols,
-        rows,
-        env: null,
-      }).catch((e) => {
-        term?.writeln(`\x1b[31m${t("session.installFailed", { error: String(e) })}\x1b[0m`);
-      });
-
-      const u1 = listen<{ session_id: string; data: string }>(ptyDataEvent(installId), ({ payload }) => {
-        if (payload.session_id !== installId) return;
-        try {
-          termRef.current?.write(decodePtyChunk(payload.data));
-        } catch {}
-      });
-
-      const u2 = listen<{ session_id: string }>("pty-exit", ({ payload }) => {
-        if (payload.session_id !== installId) return;
-        termRef.current?.writeln(`\r\n\x1b[90m${t("session.installDoneRerun")}\x1b[0m`);
-        setTimeout(onFinished, 800);
-      });
-
-      listeners.push(u1, u2);
-      if (cancelled) {
-        listeners.forEach((promise) => {
-          void promise.then((f) => f()).catch(() => {});
-        });
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      listeners.forEach((promise) => {
-        void promise.then((f) => f()).catch(() => {});
-      });
-      term?.dispose();
-      termRef.current = null;
-      fitRef.current = null;
-    };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [installCmd, installId, isWindows, onFinished, ptyFontSize]);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => {
-      fitRef.current?.fit();
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [isWindows]);
-
-  return <div ref={containerRef} style={{ width: "100%", height: "100%", background: "#0a0a0c" }} />;
-}
-
-interface PanelProps {
-  sessionId: string;
-  isOpen: boolean;
-  onClose: () => void;
-  showHeader: boolean;
-}
-
-function SessionPanel({ sessionId, isOpen, onClose, showHeader }: PanelProps) {
-  const { t } = useAppI18n();
+function SessionPanel({ sessionId, isOpen }: { sessionId: string; isOpen: boolean }) {
   const isGlass = isGlassTheme(useSettingsStore((s) => s.settings.theme));
-  const textShadow = isGlass ? "var(--ci-glass-text-shadow)" : "none";
   const [hidden, setHidden] = useState(!isOpen);
-
-  const {
-    session,
-    runner,
-    runnerBadge,
-    queryInputRef,
-    pendingQuery,
-    setPendingQuery,
-    querySent,
-    installing,
-    setInstalling,
-    installId,
-    launchPrompt,
-    ptyEverActive,
-    cliAvailable,
-    recheckCli,
-    handlePtyReady,
-    handlePtyWaiting,
-    handlePtyRunning,
-    handlePtyError,
-    handleInstall,
-    handleSwitchRunner,
-    supportsPromptLaunch,
-    resumeSessionId,
-    isResumeLaunch,
-    cliCommand,
-    installCmd,
-    contextEnv,
-  } = useSessionRunnerController({ sessionId, isOpen });
+  const promptInputRef = useRef<HTMLTextAreaElement>(null);
+  const controller = useSessionRunnerController({ sessionId, isOpen });
+  const showComposer = controller.showComposer && !controller.installing;
 
   useEffect(() => {
-    if (!isOpen) return;
-    setHidden(false);
+    if (isOpen) setHidden(false);
   }, [isOpen]);
 
   useEffect(() => {
-    if (isOpen && !querySent) {
-      const t = setTimeout(() => queryInputRef.current?.focus(), 350);
-      return () => clearTimeout(t);
-    }
-  }, [isOpen, querySent, queryInputRef]);
+    if (!isOpen || !showComposer) return;
+    const timer = setTimeout(() => promptInputRef.current?.focus(), 350);
+    return () => clearTimeout(timer);
+  }, [isOpen, showComposer]);
 
-  if (!session) return null;
-
-  const waitingForPtyLaunch = querySent && !ptyEverActive && !isResumeLaunch;
-  const cliBaseArgs: string[] =
-    runner.type === "claude-code"
-      ? (resumeSessionId
-          ? ["--resume", resumeSessionId, "--dangerously-skip-permissions"]
-          : ["--dangerously-skip-permissions"])
-      : (resumeSessionId ? ["resume", resumeSessionId] : []);
-
-  const panelBackground = isGlass ? "transparent" : "var(--ci-pty-panel-bg)";
-  const titlebarBackground = isGlass ? "var(--ci-toolbar-bg)" : "var(--ci-pty-titlebar-bg)";
-  const titlebarBorder = isGlass ? "none" : "1px solid var(--ci-pty-titlebar-bdr)";
-  const titlebarText = isGlass ? "var(--ci-text)" : "var(--ci-pty-title-color)";
-  const actionButtonText = isGlass ? "var(--ci-text-muted)" : "var(--ci-pty-btn-text)";
-  const actionButtonHoverText = isGlass ? "var(--ci-text)" : "var(--ci-pty-btn-hover-text)";
-  const runnerChipBackground = isGlass ? "var(--ci-accent-bg)" : "var(--ci-pty-runner-bg)";
-  const runnerChipBorder = isGlass ? "1px solid var(--ci-accent-bdr)" : "1px solid var(--ci-pty-runner-border)";
-  const runnerChipText = isGlass ? "var(--ci-accent)" : "var(--ci-pty-runner-text)";
+  if (!controller.session) return null;
 
   return (
     <motion.div
@@ -242,158 +77,45 @@ function SessionPanel({ sessionId, isOpen, onClose, showHeader }: PanelProps) {
         inset: 0,
         zIndex: hidden ? -1 : 1,
         overflow: "hidden",
-        background: panelBackground,
-        backdropFilter: isGlass ? "none" : "blur(48px) saturate(1.5)",
-        WebkitBackdropFilter: isGlass ? "none" : "blur(48px) saturate(1.5)",
-        display: "flex",
-        flexDirection: "column",
+        background: isGlass ? "transparent" : "var(--ci-pty-panel-bg)",
         visibility: hidden ? "hidden" : "visible",
-        textShadow,
+        textShadow: isGlass ? "var(--ci-glass-text-shadow)" : "none",
       }}
     >
-      {showHeader && (
-        <div
-          style={{
-            display: "flex", alignItems: "center", gap: 10,
-            padding: "12px 16px 10px",
-            borderBottom: titlebarBorder,
-            flexShrink: 0,
-            cursor: "default",
-            userSelect: "none",
-            WebkitUserSelect: "none",
-            background: titlebarBackground,
-          }}
-        >
-          <div style={{ width: 54, flexShrink: 0 }} />
+      <SessionRunnerSurface
+        sessionId={sessionId}
+        isGlass={isGlass}
+        isOpen={isOpen}
+        controller={controller}
+      />
 
-          <span style={{
-            flex: 1, fontSize: 12, fontWeight: 600,
-            color: titlebarText,
-            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-            cursor: "default",
-            letterSpacing: -0.2,
-          }}>
-            {installing ? t("session.installingRunner", { runner: runnerBadge }) : session.name}
-          </span>
-
-          <span
-            style={{
-              fontSize: 10, padding: "2px 8px", borderRadius: 99,
-              background: runnerChipBackground,
-              border: runnerChipBorder,
-              color: runnerChipText, fontFamily: "monospace",
-              cursor: "default",
-            }}
-          >
-            {runnerBadge}
-          </span>
-
-          {installing && (
-            <button
-              onClick={() => { setInstalling(false); recheckCli(); }}
-              onMouseDown={(e) => e.stopPropagation()}
-              style={{
-                background: "none",
-                border: "none",
-                padding: "2px 2px",
-                color: actionButtonText,
-                fontSize: 11,
-                fontWeight: 600,
-                cursor: "pointer",
-                transition: "color 0.12s, opacity 0.12s",
-              }}
-              onMouseEnter={e => {
-                e.currentTarget.style.color = actionButtonHoverText;
-                e.currentTarget.style.opacity = "0.8";
-              }}
-              onMouseLeave={e => {
-                e.currentTarget.style.color = actionButtonText;
-                e.currentTarget.style.opacity = "1";
-              }}
-            >
-              {t("common.cancel")}
-            </button>
-          )}
-
-          {!installing && (
-            <button
-              onClick={onClose}
-              onMouseDown={(e) => e.stopPropagation()}
-              style={{
-                background: "none",
-                border: "none",
-                padding: "2px 2px",
-                color: actionButtonText,
-                fontSize: 11,
-                fontWeight: 600,
-                cursor: "pointer",
-                transition: "color 0.12s, opacity 0.12s",
-              }}
-              onMouseEnter={e => {
-                e.currentTarget.style.color = actionButtonHoverText;
-                e.currentTarget.style.opacity = "0.8";
-              }}
-              onMouseLeave={e => {
-                e.currentTarget.style.color = actionButtonText;
-                e.currentTarget.style.opacity = "1";
-              }}
-            >
-              {t("session.collapse")}
-            </button>
-          )}
-        </div>
-      )}
-
-      <div style={{ flex: 1, overflow: "hidden", position: "relative", display: "flex", flexDirection: "column" }}>
-        <SessionRunnerSurface
-          isGlass={isGlass}
-          isOpen={isOpen}
-          installing={installing}
-          installId={installId}
-          installCmd={installCmd}
-          recheckCli={recheckCli}
-          querySent={querySent}
-          ptyEverActive={ptyEverActive}
-          sessionId={sessionId}
-          cliCommand={cliCommand}
-          cliBaseArgs={cliBaseArgs}
-          workdir={session.workdir}
-          launchPrompt={launchPrompt}
-          supportsPromptLaunch={supportsPromptLaunch}
-          handlePtyReady={handlePtyReady}
-          handlePtyWaiting={handlePtyWaiting}
-          handlePtyRunning={handlePtyRunning}
-          handlePtyError={handlePtyError}
-          contextEnv={contextEnv}
-          InstallTerminal={InstallTerminal}
-        />
-
+      {showComposer && (
         <motion.div
-          initial={false}
-          animate={(!querySent || waitingForPtyLaunch) && !installing ? { opacity: 1, scale: 1 } : { opacity: 0, scale: 0.96, pointerEvents: "none" as const }}
+          initial={{ opacity: 0, scale: 0.96 }}
+          animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 0.18 }}
           style={{ position: "absolute", inset: 0 }}
         >
-          {(!querySent || waitingForPtyLaunch) && !installing && (
-            <SessionPromptComposer
-              pendingQuery={pendingQuery}
-              setPendingQuery={setPendingQuery}
-              queryInputRef={queryInputRef}
-              querySent={querySent}
-              waitingForPtyLaunch={waitingForPtyLaunch}
-              runnerType={runner.type}
-              runnerBadge={runnerBadge}
-              cliAvailable={cliAvailable}
-              cliCommand={cliCommand}
-              installCmd={installCmd}
-              isGlass={isGlass}
-              launchDisabled={waitingForPtyLaunch}
-              handleSwitchRunner={handleSwitchRunner}
-              handleInstall={handleInstall}
-            />
-          )}
+          <SessionPromptComposer
+            pendingQuery={controller.draft}
+            setPendingQuery={controller.setDraft}
+            queryInputRef={promptInputRef}
+            waitingForPtyLaunch={controller.waitingForLaunch}
+            permissionMode={controller.permissionMode}
+            onPermissionModeChange={controller.setPermissionMode}
+            runnerType={controller.runner.type}
+            runnerBadge={controller.runnerBadge}
+            cliAvailable={controller.cliAvailable}
+            cliCommand={controller.cliCommand}
+            installCmd={controller.installCmd}
+            isGlass={isGlass}
+            onSubmit={controller.handleSubmitDraft}
+            onCancel={controller.canCancelNewTask ? controller.handleCancelNewTask : undefined}
+            handleSwitchRunner={controller.handleSwitchRunner}
+            handleInstall={controller.handleInstall}
+          />
         </motion.div>
-      </div>
+      )}
     </motion.div>
   );
 }
@@ -401,17 +123,14 @@ function SessionPanel({ sessionId, isOpen, onClose, showHeader }: PanelProps) {
 export function SessionDetail({
   emptyState,
   openSessionId,
-  showPanelHeader = true,
 }: {
   emptyState?: ReactNode;
   openSessionId?: string | null;
-  showPanelHeader?: boolean;
 }) {
   const { t } = useAppI18n();
   // 只订阅需要的字段：订阅整个 store 会让每次 git diff 刷新、状态翻转
   // 都重渲染这里，进而重渲染所有已挂载的 SessionPanel。
   const expandedSessionId = useSessionStore((s) => s.expandedSessionId);
-  const setExpandedSession = useSessionStore((s) => s.setExpandedSession);
   const sessionIds = useSessionStore(useShallow((s) => s.sessions.map((item) => item.id)));
   const visibleSessionId = openSessionId === undefined ? expandedSessionId : openSessionId;
 
@@ -432,13 +151,7 @@ export function SessionDetail({
   return (
     <div style={{ position: "relative", width: "100%", height: "100%", minHeight: 0, overflow: "hidden" }}>
       {mountedIds.map((sid) => (
-        <SessionPanel
-          key={sid}
-          sessionId={sid}
-          isOpen={visibleSessionId === sid}
-          onClose={() => setExpandedSession(null)}
-          showHeader={showPanelHeader}
-        />
+        <SessionPanel key={sid} sessionId={sid} isOpen={visibleSessionId === sid} />
       ))}
       {!visibleSessionId && (
         emptyState ? <>{emptyState}</> : <SessionDetailEmptyState message={t("session.emptyRightPanel")} />

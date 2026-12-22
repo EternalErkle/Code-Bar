@@ -9,6 +9,14 @@ import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
 export type SessionStatus = "idle" | "running" | "waiting" | "suspended" | "done" | "error";
 
+/// 启动 CLI 时使用的权限模式。旧会话没有该字段，一律按 default 处理。
+export const PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypass"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+export function resolvePermissionMode(value: unknown): PermissionMode {
+  return PERMISSION_MODES.find((mode) => mode === value) ?? "default";
+}
+
 export interface DiffFile {
   path: string;
   type: "added" | "modified" | "deleted";
@@ -47,6 +55,7 @@ export interface ClaudeSession {
   createdAt: number;
   diffFiles: DiffFile[];
   runner: RunnerConfig;
+  permissionMode?: PermissionMode;
   pid?: number;
   branchName?: string;     // AI 在本 session 中使用的 git 分支名（如 ci/1a2b3c/session-3）
   baseBranch?: string;     // 任务开始时的基础分支（如 main/master）

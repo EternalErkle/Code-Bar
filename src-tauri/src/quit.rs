@@ -112,10 +112,7 @@ pub fn end_all_sessions(app: &tauri::AppHandle) {
 
 /// The only call into the PTY layer on exit.
 fn shutdown_sessions(app: &tauri::AppHandle) {
-    #[cfg(windows)]
-    crate::job_object::terminate_all(app.state::<crate::state::JobObjectMap>().inner());
-    #[cfg(not(windows))]
-    let _ = app;
+    crate::pty::shutdown_all(app);
 }
 
 /// The UI received the quit request and is now responsible for it.

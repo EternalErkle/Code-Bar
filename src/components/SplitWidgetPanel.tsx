@@ -174,7 +174,6 @@ function TerminalPane({ shown }: { shown: boolean }) {
                   args={TERMINAL_ARGS}
                   workdir={workdir}
                   active={visible && shown}
-                  enableWindowsCtrlCv
                 />
               </div>
             );

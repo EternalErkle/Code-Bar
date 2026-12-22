@@ -51,7 +51,6 @@ export function SessionDetailProvider({ children, emptyState }: { children: Reac
       {children}
       {createPortal(
         <SessionDetail
-          showPanelHeader={false}
           emptyState={emptyState}
           openSessionId={visibleSessionId}
         />,

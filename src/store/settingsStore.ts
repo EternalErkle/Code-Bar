@@ -211,6 +211,8 @@ export interface Settings {
   splitWidgetCanvas: SplitWidgetCanvas;
   /// 新 worktree 的父目录；空字符串表示自动选择
   worktreeLocation: string;
+  /** Closing the window hides it instead of quitting. Ignored on macOS, which always hides. */
+  keepRunningInTray: boolean;
 }
 
 const DEFAULT_RUNNER_PROFILE: RunnerProfile = {
@@ -273,6 +275,7 @@ const DEFAULT_SETTINGS: Settings = {
     filledSnapshot: null,
   },
   worktreeLocation: "",
+  keepRunningInTray: false,
 };
 
 interface SettingsStore {
@@ -369,6 +372,7 @@ export const useSettingsStore = create<SettingsStore>()(
             splitWidgetPanelCollapsed: persistedSettings.splitWidgetPanelCollapsed === true,
             splitWidgetCanvas: normalizeSplitWidgetCanvas(persistedSettings.splitWidgetCanvas),
             worktreeLocation: typeof persistedSettings.worktreeLocation === "string" ? persistedSettings.worktreeLocation : "",
+            keepRunningInTray: persistedSettings.keepRunningInTray === true,
             runnerProfiles,
             runner: resolveRunnerConfig(
               persistedSettings.runner?.type ?? DEFAULT_SETTINGS.runner.type,

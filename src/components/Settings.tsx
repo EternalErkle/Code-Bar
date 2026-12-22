@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { type LocaleSetting, useAppI18n } from "../i18n";
 import { useSettingsStore, type ThemeMode, type SplitWidgetCanvasItem, isGlassTheme } from "../store/settingsStore";
 import { WorktreeLocationSetting } from "./settings/WorktreeLocationSetting";
+import { WindowSettings } from "./settings/WindowSettings";
 
 const C = {
   surface: "var(--ci-surface)",
@@ -493,6 +494,8 @@ function SystemTab() {
         </div>
       </div>
       <WorktreeLocationSetting />
+
+      <WindowSettings />
     </div>
   );
 }
@@ -531,7 +534,6 @@ export default function Settings() {
         background: isGlass ? "transparent" : "var(--ci-overlay-bg)",
         backdropFilter: isGlass ? "none" : "blur(28px) saturate(1.3)",
         WebkitBackdropFilter: isGlass ? "none" : "blur(28px) saturate(1.3)",
-        borderRadius: isGlass ? 0 : "var(--ci-shell-radius)",
         display: "flex",
         padding: 0,
         boxSizing: "border-box",

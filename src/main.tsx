@@ -6,6 +6,9 @@ import { ensureI18n } from "./i18n/config";
 import { resolveEffectiveLocale } from "./i18n/locale";
 import { useSettingsStore } from "./store/settingsStore";
 import { bootstrapPersistState } from "./store/persistStorage";
+import { IS_MACOS } from "./services/platform";
+
+document.documentElement.dataset.platform = IS_MACOS ? "macos" : "other";
 
 async function main() {
   await bootstrapPersistState();

@@ -1,7 +1,5 @@
 import type { ReactNode } from "react";
 import { Files, GitBranch, GitBranchPlus, MessageSquareCode } from "lucide-react";
-import { TitleBar } from "../components/TitleBar";
-import { StatusBar } from "../components/StatusBar";
 import { ExploreSidebar } from "../components/ExploreMode";
 import { ScmSidebar } from "../components/scm/ScmSidebar";
 import { useAppI18n } from "../i18n";
@@ -67,8 +65,6 @@ export function WorkbenchSidebar({
   const inWorkbenchSection = sidebarSection !== "sessions";
 
   return (
-    <>
-      <TitleBar />
       <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
         {hasWorkspace && (
           <div style={{ width: 48, display: "flex", flexDirection: "column", alignItems: "stretch", borderInlineEnd: "1px solid var(--ci-toolbar-border)", background: "transparent" }}>
@@ -137,7 +133,5 @@ export function WorkbenchSidebar({
           </div>
         </div>
       </div>
-      <StatusBar session={session ?? undefined} />
-    </>
   );
 }

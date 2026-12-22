@@ -425,6 +425,12 @@ export function SessionList() {
     window.addEventListener("focus", check);
     return () => window.removeEventListener("focus", check);
   }, [sessionIdsKey]);
+  const newSessionRequested = useWorkbenchStore((s) => s.newSessionRequested);
+  useEffect(() => {
+    if (!newSessionRequested) return;
+    setShowNewSessionForm(true);
+    useWorkbenchStore.getState().clearNewSessionRequest();
+  }, [newSessionRequested]);
 
   if (!activeWorkspace) return null;
 

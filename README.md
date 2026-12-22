@@ -143,7 +143,7 @@ Open a repo, create a session, and let Code Bar keep that task isolated in its o
 ## Platforms
 
 - **macOS**: regular app activation, menu bar integration, native notifications, and Unix-socket-based hook flow
-- **Windows**: tray-style behavior, PowerShell/notify compatibility for Codex integrations, and `.cmd` / `.bat` PTY handling
+- **Windows**: regular taskbar window with an optional tray mode, PowerShell/notify compatibility for Codex integrations, and `.cmd` / `.bat` PTY handling
 
 ## Build from Source
 

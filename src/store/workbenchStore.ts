@@ -7,6 +7,8 @@ interface WorkbenchStore {
   sidebarSection: WorkbenchSidebarSection;
   centerSurface: WorkbenchCenterSurface;
   focusedSessionId: string | null;
+  /** Set by the tray; SessionList opens its form and clears it. */
+  newSessionRequested: boolean;
 
   setSidebarSection: (section: WorkbenchSidebarSection) => void;
   setCenterSurface: (surface: WorkbenchCenterSurface) => void;
@@ -15,12 +17,15 @@ interface WorkbenchStore {
   showExplorer: (sessionId: string) => void;
   showScm: (sessionId: string) => void;
   resetWorkbenchMode: () => void;
+  requestNewSession: () => void;
+  clearNewSessionRequest: () => void;
 }
 
 export const useWorkbenchStore = create<WorkbenchStore>()((set) => ({
   sidebarSection: "sessions",
   centerSurface: "welcome",
   focusedSessionId: null,
+  newSessionRequested: false,
 
   setSidebarSection: (section) => set({ sidebarSection: section }),
   setCenterSurface: (surface) => set({ centerSurface: surface }),
@@ -45,4 +50,6 @@ export const useWorkbenchStore = create<WorkbenchStore>()((set) => ({
     centerSurface: "welcome",
     focusedSessionId: null,
   }),
+  requestNewSession: () => set({ sidebarSection: "sessions", newSessionRequested: true }),
+  clearNewSessionRequest: () => set({ newSessionRequested: false }),
 }));

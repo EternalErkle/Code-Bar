@@ -57,6 +57,12 @@ pub fn translate(locale: AppLocale, key: &str, vars: &[(&str, &str)]) -> String 
         (AppLocale::ZhCn, "session.default_name") => "会话 {{id}}",
         (AppLocale::ZhCn, "session.continue_session") => "继续会话",
         (AppLocale::ZhCn, "tray.quit") => "退出 Code Bar",
+        (AppLocale::ZhCn, "tray.show") => "显示 Code Bar",
+        (AppLocale::ZhCn, "tray.new_session") => "新建会话",
+        (AppLocale::ZhCn, "tray.waiting") => "等待中的会话",
+        (AppLocale::ZhCn, "quit.cancel") => "取消",
+        (AppLocale::ZhCn, "quit.unresponsive") => "Code Bar 界面没有响应。现在退出会结束所有会话，未保存的文件更改将丢失。",
+        (AppLocale::ZhCn, "dialog.pick_folder") => "选择项目文件夹",
         (AppLocale::EnUs, "notifications.hook_enabled") => "Notifications and hooks are enabled\n{{detail}}",
         (AppLocale::EnUs, "notifications.hook_disabled") => "Notifications and hooks are disabled\n{{detail}}",
         (AppLocale::EnUs, "notifications.claude_listener_not_ready") => "Claude Code hook listener is not ready",
@@ -72,6 +78,12 @@ pub fn translate(locale: AppLocale, key: &str, vars: &[(&str, &str)]) -> String 
         (AppLocale::EnUs, "session.default_name") => "Session {{id}}",
         (AppLocale::EnUs, "session.continue_session") => "Continue session",
         (AppLocale::EnUs, "tray.quit") => "Quit Code Bar",
+        (AppLocale::EnUs, "tray.show") => "Show Code Bar",
+        (AppLocale::EnUs, "tray.new_session") => "New session",
+        (AppLocale::EnUs, "tray.waiting") => "Waiting sessions",
+        (AppLocale::EnUs, "quit.cancel") => "Cancel",
+        (AppLocale::EnUs, "quit.unresponsive") => "The Code Bar window is not responding. Quitting now ends all sessions and loses unsaved file changes.",
+        (AppLocale::EnUs, "dialog.pick_folder") => "Choose a project folder",
         (AppLocale::Ar, "notifications.hook_enabled") => "تم تفعيل الإشعارات والـ hooks\n{{detail}}",
         (AppLocale::Ar, "notifications.hook_disabled") => "تم تعطيل الإشعارات والـ hooks\n{{detail}}",
         (AppLocale::Ar, "notifications.claude_listener_not_ready") => "مستمع Claude Code hook غير جاهز",
@@ -87,6 +99,12 @@ pub fn translate(locale: AppLocale, key: &str, vars: &[(&str, &str)]) -> String 
         (AppLocale::Ar, "session.default_name") => "الجلسة {{id}}",
         (AppLocale::Ar, "session.continue_session") => "متابعة الجلسة",
         (AppLocale::Ar, "tray.quit") => "إنهاء Code Bar",
+        (AppLocale::Ar, "tray.show") => "إظهار Code Bar",
+        (AppLocale::Ar, "tray.new_session") => "جلسة جديدة",
+        (AppLocale::Ar, "tray.waiting") => "جلسات بانتظارك",
+        (AppLocale::Ar, "quit.cancel") => "إلغاء",
+        (AppLocale::Ar, "quit.unresponsive") => "نافذة Code Bar لا تستجيب. الإنهاء الآن يوقف كل الجلسات وتضيع تغييرات الملفات غير المحفوظة.",
+        (AppLocale::Ar, "dialog.pick_folder") => "اختر مجلد المشروع",
         _ => key,
     };
 
@@ -100,21 +118,16 @@ pub fn translate_owned(locale: AppLocale, key: &str, vars: HashMap<&str, String>
     translate(locale, key, &pairs)
 }
 
-/// 托盘菜单在 `setup()` 中创建，那时前端还没上报语言，
-/// 因此把菜单项存起来，等 `set_app_locale` 到达时再改写文案。
-#[derive(Default)]
-pub struct TrayQuitItem(pub Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>);
-
 #[tauri::command]
 pub fn set_app_locale(
+    app: tauri::AppHandle,
     locale: String,
     state: tauri::State<'_, LocaleState>,
-    tray_quit: tauri::State<'_, TrayQuitItem>,
 ) {
     let parsed = AppLocale::parse(&locale);
-    *state.0.lock().unwrap() = parsed;
-
-    if let Some(item) = tray_quit.0.lock().unwrap().as_ref() {
-        let _ = item.set_text(translate(parsed, "tray.quit", &[]));
+    let changed = std::mem::replace(&mut *state.0.lock().unwrap(), parsed) != parsed;
+    // The tray menu is built before the UI reports its language.
+    if changed {
+        crate::tray::refresh(&app);
     }
 }

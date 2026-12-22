@@ -5,7 +5,6 @@ import { motion } from "framer-motion";
 import { useAppI18n } from "../i18n";
 import { useSessionStore } from "../store/sessionStore";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
-import { TrafficLights } from "./TrafficLights";
 import { decodePtyChunk, ptyDataEvent } from "./PtyTerminal";
 import { SessionPromptComposer } from "./session/SessionPromptComposer";
 import { SessionRunnerSurface } from "./session/SessionRunnerSurface";
@@ -17,8 +16,6 @@ const SPRING = {
   damping: 28,
   mass: 0.9,
 };
-
-type DetailPresentation = "overlay" | "embedded";
 
 function SessionDetailEmptyState({ message }: { message: ReactNode }) {
   return (
@@ -159,16 +156,14 @@ interface PanelProps {
   sessionId: string;
   isOpen: boolean;
   onClose: () => void;
-  presentation: DetailPresentation;
   showHeader: boolean;
 }
 
-function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: PanelProps) {
+function SessionPanel({ sessionId, isOpen, onClose, showHeader }: PanelProps) {
   const { t } = useAppI18n();
   const isGlass = isGlassTheme(useSettingsStore((s) => s.settings.theme));
   const textShadow = isGlass ? "var(--ci-glass-text-shadow)" : "none";
   const [hidden, setHidden] = useState(!isOpen);
-  const hasOpenedRef = useRef(false);
 
   const {
     session,
@@ -205,16 +200,6 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
   }, [isOpen]);
 
   useEffect(() => {
-    if (presentation !== "overlay") return;
-    if (isOpen) {
-      hasOpenedRef.current = true;
-      invoke("resize_popup_full", { width: 700, height: 600 }).catch(() => {});
-    } else if (hasOpenedRef.current) {
-      invoke("restore_popup_bounds").catch(() => {});
-    }
-  }, [isOpen, presentation]);
-
-  useEffect(() => {
     if (isOpen && !querySent) {
       const t = setTimeout(() => queryInputRef.current?.focus(), 350);
       return () => clearTimeout(t);
@@ -231,10 +216,7 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
           : ["--dangerously-skip-permissions"])
       : (resumeSessionId ? ["resume", resumeSessionId] : []);
 
-  const isOverlay = presentation === "overlay";
-  const panelRadius = isGlass ? "var(--ci-shell-radius)" : 14;
   const panelBackground = isGlass ? "transparent" : "var(--ci-pty-panel-bg)";
-  const panelBorder = isGlass ? "none" : "1px solid var(--ci-pty-panel-border)";
   const titlebarBackground = isGlass ? "var(--ci-toolbar-bg)" : "var(--ci-pty-titlebar-bg)";
   const titlebarBorder = isGlass ? "none" : "1px solid var(--ci-pty-titlebar-bdr)";
   const titlebarText = isGlass ? "var(--ci-text)" : "var(--ci-pty-title-color)";
@@ -256,18 +238,13 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
         if (!isOpen) setHidden(true);
       }}
       style={{
-        position: isOverlay ? "fixed" : "absolute",
-        top: isOverlay ? 6 : 0,
-        left: isOverlay ? 6 : 0,
-        right: isOverlay ? 6 : 0,
-        bottom: isOverlay ? 6 : 0,
-        zIndex: hidden ? -1 : isOverlay ? 200 : 1,
-        borderRadius: isOverlay ? panelRadius : 0,
+        position: "absolute",
+        inset: 0,
+        zIndex: hidden ? -1 : 1,
         overflow: "hidden",
         background: panelBackground,
-        backdropFilter: isGlass && !isOverlay ? "none" : isGlass ? "none" : "blur(48px) saturate(1.5)",
-        WebkitBackdropFilter: isGlass && !isOverlay ? "none" : isGlass ? "none" : "blur(48px) saturate(1.5)",
-        border: isOverlay ? panelBorder : "none",
+        backdropFilter: isGlass ? "none" : "blur(48px) saturate(1.5)",
+        WebkitBackdropFilter: isGlass ? "none" : "blur(48px) saturate(1.5)",
         display: "flex",
         flexDirection: "column",
         visibility: hidden ? "hidden" : "visible",
@@ -276,32 +253,30 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
     >
       {showHeader && (
         <div
-          data-tauri-drag-region={isOverlay ? "true" : undefined}
           style={{
             display: "flex", alignItems: "center", gap: 10,
             padding: "12px 16px 10px",
             borderBottom: titlebarBorder,
             flexShrink: 0,
-            cursor: isOverlay ? "grab" : "default",
+            cursor: "default",
             userSelect: "none",
             WebkitUserSelect: "none",
             background: titlebarBackground,
           }}
         >
-          {isOverlay ? <TrafficLights onClose={onClose} size={12} gap={6} /> : <div style={{ width: 54, flexShrink: 0 }} />}
+          <div style={{ width: 54, flexShrink: 0 }} />
 
-          <span data-tauri-drag-region={isOverlay ? "true" : undefined} style={{
+          <span style={{
             flex: 1, fontSize: 12, fontWeight: 600,
             color: titlebarText,
             overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-            cursor: isOverlay ? "grab" : "default",
+            cursor: "default",
             letterSpacing: -0.2,
           }}>
             {installing ? t("session.installingRunner", { runner: runnerBadge }) : session.name}
           </span>
 
           <span
-            data-tauri-drag-region={isOverlay ? "true" : undefined}
             style={{
               fontSize: 10, padding: "2px 8px", borderRadius: 99,
               background: runnerChipBackground,
@@ -315,7 +290,6 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
 
           {installing && (
             <button
-              data-tauri-drag-region={isOverlay ? "true" : undefined}
               onClick={() => { setInstalling(false); recheckCli(); }}
               onMouseDown={(e) => e.stopPropagation()}
               style={{
@@ -343,7 +317,6 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
 
           {!installing && (
             <button
-              data-tauri-drag-region={isOverlay ? "true" : undefined}
               onClick={onClose}
               onMouseDown={(e) => e.stopPropagation()}
               style={{
@@ -426,12 +399,10 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
 }
 
 export function SessionDetail({
-  mode,
   emptyState,
   openSessionId,
   showPanelHeader = true,
 }: {
-  mode: DetailPresentation;
   emptyState?: ReactNode;
   openSessionId?: string | null;
   showPanelHeader?: boolean;
@@ -458,47 +429,20 @@ export function SessionDetail({
     setMountedIds((prev) => prev.filter((id) => liveSessionIds.has(id)));
   }, [sessionIds]);
 
-  useEffect(() => {
-    if (mode !== "overlay" || !visibleSessionId) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setExpandedSession(null);
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [mode, visibleSessionId, setExpandedSession]);
-
-  if (mode === "embedded") {
-    return (
-      <div style={{ position: "relative", width: "100%", height: "100%", minHeight: 0, overflow: "hidden" }}>
-        {mountedIds.map((sid) => (
-          <SessionPanel
-            key={sid}
-            sessionId={sid}
-            isOpen={visibleSessionId === sid}
-            onClose={() => setExpandedSession(null)}
-            presentation="embedded"
-            showHeader={showPanelHeader}
-          />
-        ))}
-        {!visibleSessionId && (
-          emptyState ? <>{emptyState}</> : <SessionDetailEmptyState message={t("session.emptyRightPanel")} />
-        )}
-      </div>
-    );
-  }
-
   return (
-    <>
+    <div style={{ position: "relative", width: "100%", height: "100%", minHeight: 0, overflow: "hidden" }}>
       {mountedIds.map((sid) => (
         <SessionPanel
           key={sid}
           sessionId={sid}
           isOpen={visibleSessionId === sid}
           onClose={() => setExpandedSession(null)}
-          presentation="overlay"
           showHeader={showPanelHeader}
         />
       ))}
-    </>
+      {!visibleSessionId && (
+        emptyState ? <>{emptyState}</> : <SessionDetailEmptyState message={t("session.emptyRightPanel")} />
+      )}
+    </div>
   );
 }

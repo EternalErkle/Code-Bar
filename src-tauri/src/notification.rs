@@ -1,13 +1,7 @@
-// ── 自定义通知模块（macOS 点击回调支持）──────────────────────────
-//
-// 标准的 tauri-plugin-notification 基于 notify-rust，而 notify-rust
-// 在 macOS 上虽然依赖 mac-notification-sys（支持点击回调），
-// 但自身未处理回调事件。
-//
-// 本模块直接调用 mac-notification-sys，实现：
-//   1. 通知常驻等待用户交互（send_notification 会阻塞直到用户响应）
-//   2. 用户点击通知后，统一走 focus_popup(session_id) 链路
-//   3. 在独立线程中执行，不阻塞主线程
+//! System notifications. Clicking one opens the session it belongs to.
+//!
+//! `tauri-plugin-notification` drops click events on desktop, so macOS and Windows talk
+//! to their native crates directly. Linux uses the plugin and has no click handling.
 
 #[cfg(target_os = "macos")]
 pub mod macos {
@@ -19,7 +13,7 @@ pub mod macos {
     ///
     /// - 在独立线程中调用 `mac_notification_sys::send_notification`，
     ///   该调用会**阻塞**直到用户对通知做出响应（点击 / 关闭 / 忽略）。
-    /// - 用户点击通知正文后，统一走 `focus_popup(session_id)`。
+    /// - 用户点击通知正文后，统一走 `window::show_session(session_id)`。
     ///
     /// `subtitle` 可传 `None`；`sound` 传 `true` 时播放默认提示音。
     pub fn send_with_click_callback(
@@ -72,9 +66,9 @@ pub mod macos {
                     let sid = session_id.clone();
                     let app_for_focus = app.clone();
                     if let Err(err) = app.run_on_main_thread(move || {
-                        crate::window::focus_popup(app_for_focus, sid);
+                        crate::window::show_session(&app_for_focus, sid);
                     }) {
-                        eprintln!("[notification] run_on_main_thread(focus_popup) 失败: {err}");
+                        eprintln!("[notification] run_on_main_thread(show_session) 失败: {err}");
                     }
                 }
                 Ok(mac_notification_sys::NotificationResponse::ActionButton(ref action)) => {
@@ -82,9 +76,9 @@ pub mod macos {
                     let sid = session_id.clone();
                     let app_for_focus = app.clone();
                     if let Err(err) = app.run_on_main_thread(move || {
-                        crate::window::focus_popup(app_for_focus, sid);
+                        crate::window::show_session(&app_for_focus, sid);
                     }) {
-                        eprintln!("[notification] run_on_main_thread(focus_popup) 失败: {err}");
+                        eprintln!("[notification] run_on_main_thread(show_session) 失败: {err}");
                     }
                 }
                 Ok(other) => {
@@ -98,12 +92,42 @@ pub mod macos {
     }
 }
 
-// ── Tauri 命令：统一入口 ─────────────────────────────────────────
+#[cfg(windows)]
+fn send_windows(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    sound: bool,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    use tauri_winrt_notification::{Sound, Toast};
 
-/// 发送系统通知（macOS：使用原生回调；其他平台：降级到 tauri-plugin-notification）
-///
-/// 用户点击通知后，后端会统一调度 `focus_popup(session_id)`。
-#[tauri::command]
+    // Windows only shows toasts for registered identities. The installer registers ours;
+    // a dev build borrows PowerShell's.
+    let app_id = if cfg!(debug_assertions) {
+        Toast::POWERSHELL_APP_ID.to_string()
+    } else {
+        app.config().identifier.clone()
+    };
+    let handle = app.clone();
+    Toast::new(&app_id)
+        .title(title)
+        .text1(body)
+        .sound(sound.then_some(Sound::Default))
+        .on_activated(move |_| {
+            // Called on a WinRT thread.
+            let target = handle.clone();
+            let session_id = session_id.clone();
+            let _ = handle.run_on_main_thread(move || {
+                crate::window::show_session(&target, session_id);
+            });
+            Ok(())
+        })
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+/// Sends a notification unless the user turned notifications off.
 pub fn send_notification_with_callback(
     app: tauri::AppHandle,
     title: String,
@@ -112,44 +136,44 @@ pub fn send_notification_with_callback(
     sound: Option<bool>,
     session_id: Option<String>,
 ) -> Result<(), String> {
-    use tauri::Manager;
-
     if !crate::integration_control::notifications_and_hooks_enabled(&app) {
         eprintln!("[notification] skipped because notifications and hooks are disabled");
         return Ok(());
     }
 
-    let play_sound = sound.unwrap_or(true);
+    let sound = sound.unwrap_or(true);
 
     #[cfg(target_os = "macos")]
     {
-        macos::send_with_click_callback(app, title, body, subtitle, play_sound, session_id);
-        return Ok(());
+        macos::send_with_click_callback(app, title, body, subtitle, sound, session_id);
+        Ok(())
     }
 
-    // 非 macOS 平台降级到 tauri-plugin-notification
     #[cfg(not(target_os = "macos"))]
     {
-        use tauri_plugin_notification::NotificationExt;
-        let _ = subtitle; // 避免 unused warning
-        let _ = play_sound;
-        eprintln!(
-            "[notification] desktop send requested: title={title:?} body_len={}",
-            body.chars().count()
-        );
-        app.notification()
-            .builder()
-            .title(&title)
-            .body(&body)
-            .show()
-            .map_err(|e| {
-                crate::i18n::translate(
-                    crate::i18n::current_locale(&app.state::<crate::i18n::LocaleState>()),
-                    "notifications.send_failed",
-                    &[("error", &e.to_string())],
-                )
-            })?;
-        eprintln!("[notification] desktop send queued");
-        Ok(())
+        use tauri::Manager;
+        let _ = subtitle;
+
+        #[cfg(windows)]
+        let sent = send_windows(&app, &title, &body, sound, session_id);
+        #[cfg(not(windows))]
+        let sent = {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = (sound, session_id);
+            app.notification()
+                .builder()
+                .title(&title)
+                .body(&body)
+                .show()
+                .map_err(|e| e.to_string())
+        };
+
+        sent.map_err(|e| {
+            crate::i18n::translate(
+                crate::i18n::current_locale(&app.state::<crate::i18n::LocaleState>()),
+                "notifications.send_failed",
+                &[("error", &e)],
+            )
+        })
     }
 }

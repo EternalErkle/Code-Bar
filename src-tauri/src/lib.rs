@@ -10,7 +10,6 @@ mod integration_control;
 mod notification;
 mod provider_sessions;
 mod pty;
-mod runner;
 mod runtime_scope;
 mod session_files;
 mod session_lifecycle;
@@ -21,8 +20,7 @@ mod util;
 mod window;
 
 use state::{
-    GitWatcherMap, PopupVisible, PreExpandPos, ProcessMap, PtyKillerMap, PtyMasterMap,
-    PtySessionMetaMap, PtyWriterMap, RestoringLock,
+    GitWatcherMap, PopupVisible, PreExpandPos, RestoringLock,
 };
 use tauri::{
     image::Image,
@@ -55,6 +53,7 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     fix_path_env();
 
+    let ptys = pty::PtyRegistry::default();
     let builder = tauri::Builder::default();
     #[cfg(not(debug_assertions))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -67,18 +66,13 @@ pub fn run() {
         .plugin(tauri_plugin_liquid_glass::init())
         .plugin(tauri_plugin_notification::init())
         .manage(i18n::LocaleState::default())
-        .manage(ProcessMap::default())
-        .manage(PtyWriterMap::default())
-        .manage(PtyKillerMap::default())
-        .manage(PtyMasterMap::default())
-        .manage(PtySessionMetaMap::default())
+        .manage(ptys.processes.clone())
+        .manage(ptys.meta.clone())
+        .manage(ptys)
         .manage(GitWatcherMap::default())
         .manage(PopupVisible::new(false))
         .manage(PreExpandPos::new())
         .manage(RestoringLock::new());
-
-    #[cfg(windows)]
-    let builder = builder.manage(job_object::new_map());
 
     let builder = builder
         .setup(|app| {
@@ -186,14 +180,7 @@ pub fn run() {
             let app_handle2 = app.handle().clone();
             app.on_menu_event(move |_app, event| {
                 if event.id().as_ref() == "quit" {
-                    // Windows：退出前把所有仍存活的 PTY 会话对应的进程树杀干净，
-                    // 否则 shell 派生出的子进程（比如正在跑的 python 脚本）会变成孤儿，
-                    // 只能在任务管理器里手动结束。
-                    #[cfg(windows)]
-                    {
-                        let job_map = app_handle2.state::<crate::state::JobObjectMap>().inner().clone();
-                        crate::job_object::terminate_all(&job_map);
-                    }
+                    pty::shutdown_all(&app_handle2);
                     app_handle2.exit(0);
                 }
             });
@@ -218,11 +205,6 @@ pub fn run() {
             window::load_popup_bounds,
             window::restore_popup_bounds,
             // API Key 安全存储
-            // Runner（子进程模式）
-            runner::start_runner,
-            runner::stop_runner,
-            runner::start_claude_session,
-            runner::stop_claude_session,
             // CLI 检测
             cli_detect::check_cli,
             // Git diff
@@ -274,6 +256,7 @@ pub fn run() {
             pty::resize_pty,
             pty::stop_pty_session,
             pty::send_pty_query,
+            pty::save_pasted_image,
             // 通知 & Hooks
             hooks::send_notification,
             i18n::set_app_locale,
@@ -316,14 +299,9 @@ pub fn run() {
                 if code.is_none() {
                     api.prevent_exit();
                 } else {
-                    // 真正要退出了（code 为 Some）：兜底再清一次 Job Object，
-                    // 覆盖托盘菜单以外的退出路径（例如系统关机、未来新增的退出入口）。
-                    // terminate_all 会清空表，重复调用是无害的空操作。
-                    #[cfg(windows)]
-                    {
-                        let job_map = app.state::<crate::state::JobObjectMap>().inner().clone();
-                        crate::job_object::terminate_all(&job_map);
-                    }
+                    // 真正要退出了（code 为 Some）：覆盖托盘菜单以外的退出路径。
+                    // shutdown_all 幂等，重复调用无害。
+                    pty::shutdown_all(app);
                 }
             }
             _ => {}

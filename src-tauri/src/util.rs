@@ -112,66 +112,70 @@ pub fn hook_socket_path(file_name: &str) -> String {
         .to_string()
 }
 
-#[cfg(windows)]
-fn extract_node_script_from_cmd_shim(command: &str) -> Option<PathBuf> {
-    let shim_path = PathBuf::from(command);
-    let shim_dir = shim_path.parent()?;
-    let content = std::fs::read_to_string(&shim_path).ok()?;
-
-    for line in content.lines() {
-        let marker = "\"%dp0%\\";
-        let Some(start) = line.find(marker) else {
-            continue;
-        };
-        let rest = &line[start + marker.len()..];
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        let rel = &rest[..end];
-        if !(rel.ends_with(".js") || rel.ends_with(".cjs") || rel.ends_with(".mjs")) {
-            continue;
+/// 解析 npm / pnpm 生成的 .cmd shim，返回它真正启动的文件（脚本或原生 .exe）。
+///
+/// 只看带 `%*` 的行，即真正转发参数的那一行；同一行里 node.exe 是解释器，跳过。
+#[cfg(any(windows, test))]
+fn extract_target_from_cmd_shim(content: &str) -> Option<String> {
+    for line in content.lines().filter(|line| line.contains("%*")) {
+        for quoted in line.split('"').skip(1).step_by(2) {
+            let Some(rel) = quoted
+                .strip_prefix("%dp0%\\")
+                .or_else(|| quoted.strip_prefix("%~dp0\\"))
+                .or_else(|| quoted.strip_prefix("%~dp0"))
+            else {
+                continue;
+            };
+            let rel = rel.replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let is_target = [".js", ".cjs", ".mjs", ".exe"]
+                .iter()
+                .any(|ext| lower.ends_with(ext));
+            if is_target && lower.rsplit('/').next() != Some("node.exe") {
+                return Some(rel);
+            }
         }
-        return Some(shim_dir.join(rel.replace('\\', "/")));
     }
-
     None
 }
 
+/// 把 .cmd / .bat shim 还原成它启动的程序，避免参数经过 cmd.exe。
+/// 无法识别时原样返回，由调用方决定如何处理批处理文件。
 pub fn resolve_windows_pty_command(command: &str, args: &[String]) -> (String, Vec<String>) {
     #[cfg(windows)]
     {
         let path = PathBuf::from(command);
-        let ext = path
+        let is_batch = path
             .extension()
             .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase());
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+        let target = is_batch
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+            .and_then(|content| extract_target_from_cmd_shim(&content))
+            .and_then(|rel| Some(path.parent()?.join(rel)))
+            .filter(|target| target.exists());
 
-        if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
-            if let Some(script) = extract_node_script_from_cmd_shim(command) {
-                let shim_dir = path.parent().map(PathBuf::from);
-                let sibling_node = shim_dir
-                    .as_ref()
-                    .map(|dir| dir.join("node.exe"))
-                    .filter(|node| node.exists());
-                let node = sibling_node.unwrap_or_else(|| {
-                    PathBuf::from(crate::cli_detect::resolve_command_path("node"))
-                });
-                if node.exists() && script.exists() {
-                    let mut launch_args = Vec::with_capacity(args.len() + 1);
-                    launch_args.push(script.to_string_lossy().to_string());
-                    launch_args.extend(args.iter().cloned());
-                    return (node.to_string_lossy().to_string(), launch_args);
-                }
+        if let Some(target) = target {
+            let target_str = target.to_string_lossy().to_string();
+            if target_str.to_ascii_lowercase().ends_with(".exe") {
+                return (target_str, args.to_vec());
+            }
+            let node = path
+                .parent()
+                .map(|dir| dir.join("node.exe"))
+                .filter(|node| node.exists())
+                .unwrap_or_else(|| PathBuf::from(crate::cli_detect::resolve_command_path("node")));
+            if node.exists() {
+                let mut launch_args = Vec::with_capacity(args.len() + 1);
+                launch_args.push(target_str);
+                launch_args.extend(args.iter().cloned());
+                return (node.to_string_lossy().to_string(), launch_args);
             }
         }
-
-        (command.to_string(), args.to_vec())
     }
 
-    #[cfg(not(windows))]
-    {
-        (command.to_string(), args.to_vec())
-    }
+    (command.to_string(), args.to_vec())
 }
 
 /// 展开路径中的 `~` 前缀为用户 HOME 目录
@@ -358,4 +362,31 @@ pub fn find_cli_path(runner_type: &str, custom_path: &str) -> String {
         _ => return custom_path.to_string(),
     };
     crate::cli_detect::resolve_command_path(bin_name)
+}
+
+#[cfg(test)]
+mod shim_tests {
+    use super::extract_target_from_cmd_shim;
+
+    #[test]
+    fn finds_native_and_script_targets() {
+        let native = "@ECHO off\r\nSET dp0=%~dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        assert_eq!(
+            extract_target_from_cmd_shim(native).as_deref(),
+            Some("node_modules/@anthropic-ai/claude-code/bin/claude.exe")
+        );
+
+        let npm = "IF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n)\r\nendLocal & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        assert_eq!(
+            extract_target_from_cmd_shim(npm).as_deref(),
+            Some("node_modules/@openai/codex/bin/codex.js")
+        );
+
+        let pnpm = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\..\\pkg\\cli.js\" %*\r\n)";
+        assert_eq!(
+            extract_target_from_cmd_shim(pnpm).as_deref(),
+            Some("../pkg/cli.js")
+        );
+        assert_eq!(extract_target_from_cmd_shim("@echo off\r\necho %*"), None);
+    }
 }

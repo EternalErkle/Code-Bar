@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { flushUiState } from "../store/persistStorage";
-import { useWorkspaceStore, type Workspace } from "../store/workspaceStore";
+import { useProjectStore } from "../store/projectStore";
+import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 
 /// `code` is translated under `projects.errors`, `detail` names the file or the OS error.
 export interface ProjectError {
@@ -39,10 +41,51 @@ export interface ProjectContext {
   knowledge: ContextFile[];
   memory: ContextFile[];
   history: ClosedSession[];
+  version: string;
 }
 
-export const loadProjectContext = (projectId: string) =>
-  invoke<ProjectContext>("load_project_context", { projectId });
+export async function loadProjectContext(projectId: string): Promise<ProjectContext> {
+  // The backend reads the project's settings from the saved state.
+  await flushUiState();
+  const context = await invoke<ProjectContext>("load_project_context", { projectId });
+  useProjectStore.getState().setVersion(projectId, context.version);
+  return context;
+}
+
+/// Follows which context version each session starts with. Returns the function that stops it.
+export function trackAppliedContext(): () => void {
+  if (!("__TAURI_INTERNALS__" in window)) return () => {};
+  const unlisten = listen<{ projectId: string; sessionId: string; version: string; error: ProjectError | null }>(
+    "project-context-applied",
+    ({ payload }) => {
+      const { projectId, sessionId, version, error } = payload;
+      useProjectStore.getState().setApplied(projectId, sessionId, { version, error });
+    }
+  );
+  return () => { void unlisten.then((stop) => stop()).catch(() => {}); };
+}
+
+/// Ends the CLI and opens the same conversation again with the present project context.
+export async function restartAndResume(sessionId: string): Promise<void> {
+  await flushUiState();
+  await invoke("stop_pty_session", { sessionId });
+  useSessionStore.getState().requestRestart(sessionId);
+}
+
+export function recordClosedSession(session: ClaudeSession, repoPath: string): Promise<void> {
+  const entry: ClosedSession = {
+    sessionId: session.id,
+    name: session.name,
+    runnerType: session.runner.type,
+    repoPath,
+    branch: session.branchName ?? null,
+    firstTask: session.firstTask ?? session.currentTask,
+    lastTask: session.currentTask,
+    createdAt: session.createdAt,
+    closedAt: Date.now(),
+  };
+  return invoke<void>("record_closed_session", { projectId: session.workspaceId, entry });
+}
 
 export const saveProjectInstructions = (projectId: string, text: string, base: string) =>
   invoke<void>("save_project_instructions", { projectId, text, base });
@@ -75,12 +118,6 @@ export const findClaudeMemory = (projectId: string) =>
 /// Copies Claude's notes into the project and leaves the originals. Returns the number copied.
 export const copyClaudeMemory = (projectId: string) =>
   invoke<number>("copy_claude_memory", { projectId });
-
-/// The backend reads project settings from the saved state, so a change is written out at once.
-export async function updateProjectSettings(projectId: string, patch: Partial<Pick<Workspace, "projectMemory">>) {
-  useWorkspaceStore.getState().updateWorkspace(projectId, patch);
-  await flushUiState();
-}
 
 export const deleteProjectContext = (projectId: string) =>
   invoke<void>("delete_project_context", { projectId });

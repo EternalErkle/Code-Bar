@@ -11,13 +11,12 @@ import {
   saveProjectInstructions,
   saveProjectMemory,
   toProjectError,
-  updateProjectSettings,
   type ClaudeMemory,
   type ProjectError,
 } from "../../services/projectContext";
 import { useSessionStore } from "../../store/sessionStore";
 import { RUNNER_LABELS, type RunnerType } from "../../store/settingsStore";
-import { pathBasename } from "../../store/workspaceStore";
+import { pathBasename, useWorkspaceStore } from "../../store/workspaceStore";
 import { descriptionStyle, ToggleRow } from "../settings/controls";
 import { buttonStyle, FileMeta, ProjectErrorText, RemoveButton, rowStyle, TextEditor, type ProjectTabProps } from "./parts";
 
@@ -145,7 +144,10 @@ function MemoryLocation({ project, reload }: Pick<ProjectTabProps, "project" | "
         label={t("projects.memory.useProject")}
         description={t("projects.memory.useProjectHint")}
         value={project.projectMemory ?? false}
-        onChange={(projectMemory) => { void updateProjectSettings(project.id, { projectMemory }).then(reload); }}
+        onChange={(projectMemory) => {
+          useWorkspaceStore.getState().updateWorkspace(project.id, { projectMemory });
+          void reload();
+        }}
       />
     </section>
   );
@@ -229,7 +231,7 @@ export function HistoryTab({ project, context }: ProjectTabProps) {
       name: session.name,
       runnerType: session.runner.type as string,
       branch: session.branchName ?? null,
-      task: session.currentTask,
+      task: session.firstTask ?? session.currentTask,
       date: session.createdAt,
       open: true,
     })),

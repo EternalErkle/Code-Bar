@@ -239,6 +239,7 @@ pub fn run() {
             usage::refresh_runner_usage,
             // Project context
             projects::load_project_context,
+            projects::record_closed_session,
             projects::save_project_instructions,
             projects::read_project_memory,
             projects::save_project_memory,

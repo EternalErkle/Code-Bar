@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { deleteProjectContext } from "./projectContext";
+import { deleteProjectContext, recordClosedSession } from "./projectContext";
 import { sanitizeRunnerConfig, useSettingsStore } from "../store/settingsStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
@@ -240,6 +240,7 @@ async function removeOne(
         },
       });
     }
+    await recordClosedSession(session, session.repoPath ?? workspace.path).catch(warn("saving the history entry"));
     await invoke("mark_deleted_items", {
       sessionIds: [session.id],
       workspaceIds: [],

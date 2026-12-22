@@ -7,6 +7,7 @@ import { motion } from "framer-motion";
 import { WorkspaceStack } from "./components/WorkspaceStack";
 import { SessionList } from "./components/SessionList";
 import { StateNotices } from "./components/StateNotices";
+import { trackAppliedContext } from "./services/projectContext";
 import { toRecoveryBinding } from "./services/sessionLifecycle";
 import { SplitWidgetPanel } from "./components/SplitWidgetPanel";
 import { TitleBar } from "./components/TitleBar";
@@ -357,6 +358,8 @@ export default function App() {
     });
     return () => { unlisten.then((f) => f()).catch(() => {}); };
   }, [closeSettings, setActiveSession, setExpandedSession, refreshSessionDiff]);
+
+  useEffect(() => trackAppliedContext(), []);
 
   // ── 启动时批量信任所有已有 workspace 目录（写入 claude settings）──
   useEffect(() => {

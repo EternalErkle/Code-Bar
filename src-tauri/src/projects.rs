@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::ui_state::{claude_project_dir_name, quarantine_file, write_atomically};
 use crate::util::{expand_path, home_dir, normalize_expanded_path};
@@ -146,7 +146,7 @@ fn regular_file(path: &Path) -> Result<Option<fs::Metadata>> {
 
 // ── Files ─────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextFile {
     name: String,
@@ -332,6 +332,7 @@ struct SavedSession {
     workspace_id: String,
     repo_path: Option<String>,
     branch_name: Option<String>,
+    first_task: String,
     current_task: String,
     runner: SavedRunner,
 }
@@ -465,8 +466,8 @@ fn sessions_overview(project: &Project, history: &[ClosedSession], session_id: &
             session_entry(
                 &session.name,
                 &[&session.runner.r#type, session.branch_name.as_deref().unwrap_or_default()],
+                if session.first_task.is_empty() { &session.current_task } else { &session.first_task },
                 &session.current_task,
-                "",
             )
         })
         .collect();
@@ -548,6 +549,19 @@ fn context_document(
 
 // ── Launch ────────────────────────────────────────────────────────
 
+/// Changes whenever a new session would start with something else. Memory and the session
+/// overview are left out: agents change those all the time and read them while they run.
+fn context_version(root: &Path, project: &Project) -> Result<String> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::hash::DefaultHasher::new();
+    read_text(&context_dir(root, None)?.join(INSTRUCTIONS_FILE))?.hash(&mut hasher);
+    list_files(&context_dir(root, Some(KNOWLEDGE_DIR))?)?.hash(&mut hasher);
+    project.repos().collect::<Vec<_>>().hash(&mut hasher);
+    project.project_memory.hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
 /// What a CLI needs to pick up its project. The arguments go in front of the others.
 #[derive(Debug, Default)]
 pub struct LaunchContext {
@@ -555,6 +569,7 @@ pub struct LaunchContext {
     env: Vec<(String, String)>,
     /// Claude settings are passed, so a `--settings` flag of the user would conflict.
     has_settings: bool,
+    version: String,
 }
 
 /// Batch files are started through cmd.exe, which interprets these even inside quotes.
@@ -591,7 +606,10 @@ fn prepare(
         || sessions.is_some();
 
     let write = |path: &Path, text: &str| write_atomically(path, text).map_err(|e| error("io", e));
-    let mut launch = LaunchContext::default();
+    let mut launch = LaunchContext {
+        version: context_version(root, project)?,
+        ..LaunchContext::default()
+    };
     let mut dirs = Vec::new();
     let mut document = String::new();
     if has_context {
@@ -679,6 +697,16 @@ pub fn prepare_launch(
     prepare(&root, &project, session_id, runner_type, &CliConfig::from_env()?)
 }
 
+/// Tells the UI which context version a session was started with, or why it has none.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextApplied {
+    project_id: String,
+    session_id: String,
+    version: String,
+    error: Option<ProjectError>,
+}
+
 /// Add the project to a runner launch. Terminals that belong to no project are left alone.
 /// A failure does not block the session; it starts without the context and the UI is told.
 pub fn apply_to_launch(
@@ -703,13 +731,23 @@ pub fn apply_to_launch(
         }
         Ok(launch)
     });
-    match prepared {
+    let (version, error) = match prepared {
         Ok(launch) => {
             args.splice(0..0, launch.args);
             env.get_or_insert_default().extend(launch.env);
+            (launch.version, None)
         }
-        Err(e) => eprintln!("[projects] session {session_id} starts without its project: {} {}", e.code, e.detail),
-    }
+        Err(e) => (String::new(), Some(e)),
+    };
+    let _ = app.emit(
+        "project-context-applied",
+        ContextApplied {
+            project_id,
+            session_id: session_id.to_string(),
+            version,
+            error,
+        },
+    );
 }
 
 // ── Existing Claude memory ────────────────────────────────────────
@@ -834,15 +872,17 @@ pub struct ProjectContext {
     knowledge: Vec<ContextFile>,
     memory: Vec<ContextFile>,
     history: Vec<ClosedSession>,
+    version: String,
 }
 
-fn load_context(root: &Path) -> Result<ProjectContext> {
+fn load_context(root: &Path, project: &Project) -> Result<ProjectContext> {
     let context = context_dir(root, None)?;
     Ok(ProjectContext {
         instructions: read_text(&context.join(INSTRUCTIONS_FILE))?,
         knowledge: list_files(&context_dir(root, Some(KNOWLEDGE_DIR))?)?,
         memory: list_files(&context_dir(root, Some(MEMORY_DIR))?)?,
         history: read_history(root)?,
+        version: context_version(root, project)?,
         folder: context.to_string_lossy().to_string(),
     })
 }
@@ -850,8 +890,19 @@ fn load_context(root: &Path) -> Result<ProjectContext> {
 #[tauri::command]
 pub async fn load_project_context(app: tauri::AppHandle, project_id: String) -> Result<ProjectContext> {
     let root = project_root(&app, &project_id)?;
+    let project = Project::load(&app, &project_id)?;
     let _guard = lock_projects();
-    load_context(&root)
+    load_context(&root, &project)
+}
+
+/// Remember a session that is about to be removed from the list.
+#[tauri::command]
+pub async fn record_closed_session(app: tauri::AppHandle, project_id: String, entry: ClosedSession) -> Result<()> {
+    let root = project_root(&app, &project_id)?;
+    let _guard = lock_projects();
+    let settings = launch_settings_path(&root, &entry.session_id)?;
+    record_closed(&root, entry)?;
+    remove_file(&settings)
 }
 
 #[tauri::command]
@@ -1021,7 +1072,7 @@ mod tests {
 
         let newer = temp.file("newer/spec-2.md", "v2");
         replace_knowledge(&root, "spec.md", &newer).expect("replace");
-        let names: Vec<String> = load_context(&root)
+        let names: Vec<String> = load_context(&root, &Project::default())
             .expect("load")
             .knowledge
             .into_iter()
@@ -1149,6 +1200,25 @@ mod tests {
         assert!(document.contains("Use tabs."));
         let sessions = fs::read_to_string(context.join(SESSIONS_FILE)).expect("SESSIONS.md");
         assert!(sessions.contains("line one line two"));
+    }
+
+    #[test]
+    fn the_version_follows_what_a_launch_delivers() {
+        let temp = TempDir::new("version");
+        let root = temp.root();
+        let mut project = project(&[&temp.0]);
+        let version = |project: &Project| context_version(&root, project).expect("version");
+        let empty = version(&project);
+        save_text(&memory_file(&root, "MEMORY.md").expect("path"), "note", "").expect("memory");
+        assert_eq!(version(&project), empty, "agents write memory while they run");
+
+        save_text(&root.join(CONTEXT_DIR).join(INSTRUCTIONS_FILE), "Use tabs.", "").expect("save");
+        let instructed = version(&project);
+        assert_ne!(instructed, empty);
+        project.project_memory = true;
+        assert_ne!(version(&project), instructed);
+        let launch = prepare(&root, &project, "1", "claude-code", &config(&temp)).expect("prepare");
+        assert_eq!(launch.version, version(&project));
     }
 
     #[test]

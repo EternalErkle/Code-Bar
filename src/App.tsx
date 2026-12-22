@@ -23,7 +23,7 @@ import { WorkbenchCenter } from "./workbench/WorkbenchCenter";
 const Settings = lazy(() => import("./components/Settings"));
 import { useSessionStatusEvents } from "./hooks/useSessionStatusEvents";
 import { ensureI18n, getLocaleDirection, resolveEffectiveLocale, useAppI18n } from "./i18n";
-import { useSessionStore, type DiffFile, type ClaudeSession } from "./store/sessionStore";
+import { useSessionStore, type ClaudeSession } from "./store/sessionStore";
 import {
   useSettingsStore,
   isGlassTheme,
@@ -32,10 +32,10 @@ import {
 } from "./store/settingsStore";
 import { useWorkspaceStore } from "./store/workspaceStore";
 import { useWorkbenchStore } from "./store/workbenchStore";
-import { useScmStore } from "./store/scmStore";
+import { refreshScm, setScmWatchError } from "./services/scmCommands";
+import { notifyWatchBatch } from "./services/watchEvents";
 import { useExplorerStore, type ExplorerEntry } from "./store/explorerStore";
 import { useEditorStore } from "./store/editorStore";
-import { emitWatchBatch } from "./services/watchEvents";
 import { EditorOverlays } from "./components/editor/EditorOverlays";
 import { useShallow } from "zustand/react/shallow";
 
@@ -73,9 +73,6 @@ export default function App() {
   const setActiveSession = useSessionStore((s) => s.setActiveSession);
   const setExpandedSession = useSessionStore((s) => s.setExpandedSession);
   useSessionStatusEvents();
-  const setScmSnapshot = useScmStore((s) => s.setSnapshot);
-  const setScmStatus = useScmStore((s) => s.setStatus);
-  const setScmDiffOverride = useScmStore((s) => s.setDiffOverride);
 
   const theme = useSettingsStore((s) => s.settings.theme);
   const localeSetting = useSettingsStore((s) => s.settings.locale);
@@ -220,22 +217,7 @@ export default function App() {
       const session = useSessionStore.getState().sessions.find((s) => s.id === targetId);
       if (!session) return;
 
-      await Promise.all([
-        invoke("get_git_status", {
-          sessionId: session.id,
-          workdir: session.workdir,
-        }),
-        session.baseBranch
-          ? invoke("get_git_diff_session_worktree", {
-              sessionId: session.id,
-              workdir: session.workdir,
-              baseBranch: session.baseBranch,
-            })
-          : invoke("get_git_diff", {
-              sessionId: session.id,
-              workdir: session.workdir,
-            }),
-      ]).catch(() => {});
+      await refreshScm(session.id);
 
       if (options?.reloadDirs && options.reloadDirs.length > 0) {
         await reloadExplorerDirectories(session.id, options.reloadDirs).catch(() => {});
@@ -296,7 +278,26 @@ export default function App() {
       }
       watchedWorkdirBySessionRef.current[sessionId] = workdir;
       startedWatcherSessionsRef.current.add(sessionId);
-      void invoke("start_git_watch", { sessionId, workdir }).catch(() => {});
+      invoke("start_git_watch", { sessionId, workdir })
+        .then(() => {
+          const currentWorkdir = watchedWorkdirBySessionRef.current[sessionId];
+          if (currentWorkdir === workdir) {
+            setScmWatchError(sessionId, null);
+            // 补上监听启动前错过的变化
+            refreshSessionDiff(sessionId);
+          } else if (currentWorkdir) {
+            // 目录在启动期间换过（例如 worktree 刚建好），迟到的旧监听会顶掉新的
+            void invoke("start_git_watch", { sessionId, workdir: currentWorkdir }).catch(() => {});
+          } else {
+            void invoke("stop_git_watch", { sessionId }).catch(() => {});
+          }
+        })
+        .catch((error) => {
+          // 允许下次切回该会话时重试
+          if (watchedWorkdirBySessionRef.current[sessionId] !== workdir) return;
+          startedWatcherSessionsRef.current.delete(sessionId);
+          setScmWatchError(sessionId, error);
+        });
     });
 
     [...startedWatcherSessionsRef.current].forEach((sessionId) => {
@@ -305,7 +306,7 @@ export default function App() {
       delete watchedWorkdirBySessionRef.current[sessionId];
       void invoke("stop_git_watch", { sessionId }).catch(() => {});
     });
-  }, [activeSession, workbenchSessionId, workbenchWorkdir]);
+  }, [activeSession, workbenchSessionId, workbenchWorkdir, refreshSessionDiff]);
 
   useEffect(() => () => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -419,52 +420,23 @@ export default function App() {
     // 非 Tauri 环境（纯浏览器 dev）下 listen 会因为缺少 __TAURI_INTERNALS__ 而报错，跳过
     if (!("__TAURI_INTERNALS__" in window)) return;
 
-    // git diff 更新
-    const u5 = listen<{ session_id: string; files: DiffFile[] }>(
-      "diff-update",
-      ({ payload }) => {
-        setScmSnapshot(payload.session_id, payload.files);
-      }
-    );
-
-    const u5b = listen<{ session_id: string; groups: import("./store/scmStore").ScmStatusGroups }>(
-      "scm-status-update",
-      ({ payload }) => {
-        setScmStatus(payload.session_id, payload.groups);
-      }
-    );
-
-    const u5c = listen<{ session_id: string; mode: string; file: DiffFile }>(
-      "scm-diff-side-update",
-      ({ payload }) => {
-        if (payload.mode === "staged" || payload.mode === "unstaged") {
-          setScmDiffOverride(payload.session_id, payload.file);
-        }
-      }
-    );
-
-    const u5d = listen<{ session_id: string; reason?: string; event_type?: "create" | "delete" | "rename" | "change" | "git" | "batch"; paths?: string[]; reload_dirs?: string[]; path_kinds?: Record<string, ExplorerEntry["kind"]>; rename_pairs?: Array<{ oldPath: string; newPath: string }> }>(
+    const u5d = listen<{ session_id: string; event_type?: "create" | "delete" | "rename" | "change" | "git" | "batch"; paths?: string[]; rescan?: boolean; reload_dirs?: string[]; path_kinds?: Record<string, ExplorerEntry["kind"]>; rename_pairs?: Array<{ oldPath: string; newPath: string }> }>(
       "scm-refresh-requested",
       ({ payload }) => {
         const eventType = payload.event_type ?? "batch";
-        emitWatchBatch(payload.session_id, payload.paths ?? []);
+        const paths = payload.paths ?? [];
         useExplorerStore.getState().applyWatcherEvent(payload.session_id, {
           eventType,
-          paths: payload.paths ?? [],
+          paths,
           pathKinds: payload.path_kinds,
           renamePairs: payload.rename_pairs,
         });
 
-        const reloadDirs = filterVisibleExplorerDirectories(payload.session_id, payload.reload_dirs ?? []);
-        const shouldRefreshScmOnly = eventType === "git" || eventType === "batch" || (payload.paths?.length ?? 0) === 0;
-        if (reloadDirs.length > 0) {
-          refreshSessionDiff(payload.session_id, { reloadDirs });
-          return;
-        }
+        // 切换分支、拉取之类只报告 git 状态变化，但文件内容可能都变了
+        notifyWatchBatch(payload.session_id, payload.rescan ? [] : paths);
 
-        if (shouldRefreshScmOnly) {
-          refreshSessionDiff(payload.session_id);
-        }
+        const reloadDirs = filterVisibleExplorerDirectories(payload.session_id, payload.reload_dirs ?? []);
+        refreshSessionDiff(payload.session_id, payload.rescan ? { reloadExplorer: true } : { reloadDirs });
       }
     );
 
@@ -506,9 +478,9 @@ export default function App() {
     );
 
     return () => {
-      [u5, u5b, u5c, u5d, u6, u7].forEach((p) => p.then((f) => f()).catch(() => {}));
+      [u5d, u6, u7].forEach((p) => p.then((f) => f()).catch(() => {}));
     };
-  }, [updateSession, setScmSnapshot, setScmStatus, setScmDiffOverride, refreshSessionDiff]);
+  }, [updateSession, refreshSessionDiff]);
 
   // ── 会话切换时主动拉一次 Diff（覆盖非 running / 外部改动场景）──
   useEffect(() => {

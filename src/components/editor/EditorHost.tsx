@@ -3,8 +3,7 @@ import { useAppI18n } from "../../i18n";
 import { editDraft, loadFile, reconcileFromWatcher, saveTab } from "../../services/editorCommands";
 import { useEditorBufferStore, type EditorBufferState } from "../../store/editorBufferStore";
 import { useEditorStore } from "../../store/editorStore";
-import { useScmStore } from "../../store/scmStore";
-import { type ClaudeSession, type DiffFile } from "../../store/sessionStore";
+import { type ClaudeSession } from "../../store/sessionStore";
 import { CodeEditorSurface } from "./CodeEditorSurfaceLazy";
 import { ConflictDetailSurface } from "./ConflictDetailSurface";
 import { DiffEditorSurface } from "./DiffEditorSurface";
@@ -12,7 +11,6 @@ import { ImagePreview, isPreviewableImage } from "./ImagePreview";
 
 const DiskCompareSurface = lazy(() => import("./DiskCompareSurface"));
 
-const EMPTY_DIFF_FILES: DiffFile[] = [];
 
 function EmptyEditorState({ message, action }: { message: string; action?: { label: string; onClick: () => void } }) {
   return (
@@ -121,9 +119,6 @@ export function EditorHost({
   const activeTab = useEditorStore((s) => activeTabId ? s.tabsById[activeTabId] ?? null : null);
   const reveal = useEditorStore((s) => activeTabId ? s.revealByTabId[activeTabId] ?? null : null);
   const buffer = useEditorBufferStore((s) => activeTabId ? s.buffersByTabId[activeTabId] ?? null : null);
-  const scmFiles = useScmStore((s) => session ? (s.snapshotBySessionId[session.id]?.files ?? session.diffFiles) : EMPTY_DIFF_FILES);
-  const selectedScmEntry = useScmStore((s) => session ? (s.selectedEntryBySessionId[session.id] ?? null) : null);
-  const diffOverride = useScmStore((s) => session ? (s.diffOverrideBySessionId[session.id] ?? null) : null);
   const [comparingTabId, setComparingTabId] = useState<string | null>(null);
 
   const sessionId = session?.id ?? null;
@@ -178,11 +173,11 @@ export function EditorHost({
   }
 
   if (activeTab.viewMode === "diff") {
-    if (selectedScmEntry?.group === "conflicts" && selectedScmEntry.path === path) {
-      return <ConflictDetailSurface sessionId={session.id} path={path} />;
+    const scm = activeTab.scm ?? { group: "unstaged" as const };
+    if (scm.group === "conflicts") {
+      return <ConflictDetailSurface key={activeTab.id} session={session} path={activeTab.path} />;
     }
-    const file = diffOverride?.path === path ? diffOverride : scmFiles.find((item) => item.path === path) ?? null;
-    return <DiffEditorSurface sessionId={session.id} file={file} selectedEntry={selectedScmEntry} />;
+    return <DiffEditorSurface key={activeTab.id} session={session} path={activeTab.path} scm={scm} />;
   }
 
   // 有草稿时无论读取结果如何都要显示编辑器

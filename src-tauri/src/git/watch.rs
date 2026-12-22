@@ -1,297 +1,379 @@
+//! Watches a session folder and reports grouped changes to the frontend.
+//!
+//! Events for paths inside the session folder carry those paths relative to it.
+//! Changes elsewhere in the repository, and to git's own state, only ask for a
+//! refresh. An event without paths and with `rescan` set means that anything may
+//! have changed.
+
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::{Path, PathBuf},
-    sync::mpsc::{self, RecvTimeoutError},
+    path::{Component, Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use notify::{
-    event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
+    event::{ModifyKind, RenameMode},
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
+use serde::Serialize;
 use tauri::Emitter;
 
-use crate::{
-    state::GitWatcherMap,
-    util::{background_command, expand_path},
-};
+use super::exec::{blocking, GitError, GitResult, Repo};
+use crate::{state::GitWatcherMap, util::expand_path};
 
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// A batch ends after this much silence.
+const QUIET: Duration = Duration::from_millis(300);
+/// It also ends after this long, so constant writing cannot hold back updates.
+const MAX_BATCH: Duration = Duration::from_millis(1000);
 
-fn git_text(workdir: &str, args: &[&str]) -> Result<String, String> {
-    let output = background_command("git")
-        .current_dir(workdir)
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            return Err(String::from_utf8_lossy(&output.stdout).trim().to_string());
+/// Folders that tools write to constantly. They are skipped only when git
+/// ignores them, because projects do track folders named `build` or `out`.
+const BUSY_DIRS: [&str; 13] = [
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".gradle",
+    ".idea",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    Create,
+    Delete,
+    Rename,
+    Edit,
+}
+
+impl Change {
+    fn of(kind: &EventKind) -> Option<Self> {
+        match kind {
+            EventKind::Create(_) => Some(Self::Create),
+            EventKind::Remove(_) => Some(Self::Delete),
+            EventKind::Modify(ModifyKind::Name(_)) => Some(Self::Rename),
+            // Windows reports every edit as `Any`.
+            EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any) => Some(Self::Edit),
+            _ => None,
         }
-        return Err(stderr);
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
 
-fn canonical_or_original(path: PathBuf) -> PathBuf {
-    fs::canonicalize(&path).unwrap_or(path)
-}
-
-fn resolve_git_watch_targets(workdir: &str) -> Result<(PathBuf, PathBuf, Vec<PathBuf>), String> {
-    let worktree_root = canonical_or_original(PathBuf::from(expand_path(workdir)));
-    let git_dir = git_text(workdir, &["rev-parse", "--git-dir"])?;
-    let git_dir_path = PathBuf::from(git_dir);
-    let git_dir_abs = if git_dir_path.is_absolute() {
-        git_dir_path
-    } else {
-        worktree_root.join(git_dir_path)
-    };
-    let git_dir_abs = canonical_or_original(git_dir_abs);
-
-    let mut targets = vec![worktree_root.clone(), git_dir_abs.clone()];
-    for name in ["HEAD", "index", "refs", "rebase-merge", "rebase-apply", "MERGE_HEAD"] {
-        let candidate = git_dir_abs.join(name);
-        if candidate.exists() && !targets.iter().any(|existing| existing == &candidate) {
-            targets.push(candidate);
+    fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Delete => "delete",
+            Self::Rename => "rename",
+            Self::Edit => "change",
         }
     }
-
-    Ok((worktree_root, git_dir_abs, targets))
 }
 
-/// 与 SCM 状态无关、但写入极其频繁的路径。
-///
-/// 不过滤这些会造成两类问题：
-/// 1. git 自身的锁/对象写入会把本应用发起的刷新变成新的刷新事件（自激循环）；
-/// 2. 依赖目录与构建产物在 CLI 工作时每秒产生成百上千次事件。
-fn is_ignored_path(worktree_root: &Path, git_dir: &Path, path: &Path) -> bool {
-    const IGNORED_DIRS: &[&str] = &[
-        "node_modules",
-        "target",
-        "dist",
-        "build",
-        "out",
-        ".next",
-        ".turbo",
-        ".venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".gradle",
-        ".idea",
-        ".DS_Store",
-    ];
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    Git,
+    /// Relative to the session folder, with forward slashes.
+    Session(String),
+    /// In the repository but outside the session folder.
+    Elsewhere,
+}
 
-    if path.starts_with(git_dir) {
-        // git 内部：只有引用与索引变更值得刷新
-        let relative = path.strip_prefix(git_dir).unwrap_or(path);
-        let relative_str = relative.to_string_lossy().replace('\\', "/");
-        if relative_str.starts_with("objects/")
-            || relative_str.starts_with("logs/")
-            || relative_str.starts_with("lfs/")
-            || relative_str.starts_with("modules/")
-        {
-            return true;
-        }
-        if relative_str.ends_with(".lock")
-            || relative_str.ends_with("COMMIT_EDITMSG")
-            || relative_str.ends_with("FETCH_HEAD")
-            || relative_str.ends_with("ORIG_HEAD")
-        {
-            return true;
-        }
+struct Scope {
+    session_root: PathBuf,
+    /// Repository root, or the session folder when there is no repository.
+    watch_root: PathBuf,
+    git_dir: Option<PathBuf>,
+    common_dir: Option<PathBuf>,
+    repo: Option<Repo>,
+    ignored: HashMap<PathBuf, bool>,
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Only state that changes what the tab shows. Objects, logs, locks and the
+/// folders of other worktrees change all the time.
+fn is_relevant_git_path(relative: &str, shared: bool) -> bool {
+    if relative.ends_with(".lock") {
         return false;
     }
-
-    // 只检查工作区内部的片段：绝对路径的上层目录可能恰好叫 build/out 之类，
-    // 按整条路径匹配会把整个仓库都忽略掉。
-    let Ok(relative) = path.strip_prefix(worktree_root) else {
-        return false;
-    };
-
-    relative.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy();
-        IGNORED_DIRS.iter().any(|ignored| name == *ignored)
-    })
+    let first = relative.split('/').next().unwrap_or_default();
+    if matches!(first, "refs" | "packed-refs" | "reftable") {
+        return true;
+    }
+    !shared
+        && matches!(
+            first,
+            "HEAD"
+                | "index"
+                | "MERGE_HEAD"
+                | "CHERRY_PICK_HEAD"
+                | "REVERT_HEAD"
+                | "rebase-merge"
+                | "rebase-apply"
+        )
 }
 
-fn should_emit_for_event(worktree_root: &Path, git_dir: &Path, event: &Event) -> bool {
-    let relevant_kind = matches!(
-        event.kind,
-        EventKind::Create(CreateKind::Any)
-            | EventKind::Create(CreateKind::File)
-            | EventKind::Create(CreateKind::Folder)
-            | EventKind::Modify(ModifyKind::Data(_))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::Any))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::Both))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::To))
-            | EventKind::Remove(RemoveKind::Any)
-            | EventKind::Remove(RemoveKind::File)
-            | EventKind::Remove(RemoveKind::Folder)
-    );
-    if !relevant_kind {
-        return false;
+impl Scope {
+    fn new(workdir: &str) -> GitResult<Self> {
+        let session_root = canonical(Path::new(&expand_path(workdir)));
+        let repo = Repo::open(workdir)?;
+        Ok(Self {
+            watch_root: repo
+                .as_ref()
+                .map_or_else(|| session_root.clone(), |repo| canonical(&repo.root)),
+            git_dir: repo.as_ref().map(|repo| canonical(&repo.git_dir)),
+            common_dir: repo.as_ref().map(|repo| canonical(&repo.common_dir)),
+            session_root,
+            repo,
+            ignored: HashMap::new(),
+        })
     }
 
-    event.paths.iter().any(|path| {
-        (path.starts_with(worktree_root) || path.starts_with(git_dir))
-            && !is_ignored_path(worktree_root, git_dir, path)
-    })
-}
-
-fn to_relative_path(worktree_root: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(worktree_root).ok()?;
-    Some(relative.to_string_lossy().replace('\\', "/").trim_matches('/').to_string())
-}
-
-fn parent_dir_for_relative_path(path: &str) -> String {
-    Path::new(path)
-        .parent()
-        .map(|parent| parent.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default()
-        .trim_matches('/')
-        .to_string()
-}
-
-fn classify_event_type(event: &Event, worktree_root: &Path, git_dir: &Path) -> String {
-    let touches_worktree = event.paths.iter().any(|path| path.starts_with(worktree_root));
-    let touches_git_dir = event.paths.iter().any(|path| path.starts_with(git_dir));
-    if touches_git_dir && !touches_worktree {
-        return "git".to_string();
-    }
-
-    if matches!(event.kind, EventKind::Create(CreateKind::Any) | EventKind::Create(CreateKind::File) | EventKind::Create(CreateKind::Folder)) {
-        return "create".to_string();
-    }
-    if matches!(event.kind, EventKind::Remove(RemoveKind::Any) | EventKind::Remove(RemoveKind::File) | EventKind::Remove(RemoveKind::Folder)) {
-        return "delete".to_string();
-    }
-    if matches!(event.kind,
-        EventKind::Modify(ModifyKind::Name(RenameMode::Any))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::Both))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::To))
-    ) {
-        return "rename".to_string();
-    }
-    "change".to_string()
-}
-
-fn collect_worktree_paths(worktree_root: &Path, event: &Event) -> Vec<String> {
-    let mut paths = event
-        .paths
-        .iter()
-        .filter(|path| path.starts_with(worktree_root))
-        .filter_map(|path| to_relative_path(worktree_root, path))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-fn infer_path_kind(worktree_root: &Path, path: &str) -> Option<&'static str> {
-    let absolute = worktree_root.join(path);
-    if absolute.is_dir() {
-        return Some("dir");
-    }
-    if absolute.is_file() {
-        return Some("file");
-    }
-    None
-}
-
-fn collect_path_kinds(worktree_root: &Path, worktree_paths: &[String]) -> serde_json::Map<String, serde_json::Value> {
-    let mut map = serde_json::Map::new();
-    for path in worktree_paths {
-        if let Some(kind) = infer_path_kind(worktree_root, path) {
-            map.insert(path.clone(), serde_json::Value::String(kind.to_string()));
+    /// `None` when the path does not matter. Git folders come first: in a normal
+    /// checkout they lie inside the working tree.
+    fn place(&mut self, path: &Path) -> Option<Place> {
+        for (dir, shared) in [(&self.git_dir, false), (&self.common_dir, true)] {
+            if let Some(relative) = dir.as_ref().and_then(|dir| path.strip_prefix(dir).ok()) {
+                return is_relevant_git_path(&slashes(relative), shared).then_some(Place::Git);
+            }
         }
+        let relative = path.strip_prefix(&self.watch_root).ok()?;
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        if relative == Path::new(".git") && self.repo.is_none() {
+            // `git init` in a folder that was not a repository.
+            return Some(Place::Git);
+        }
+        if self.is_noise(relative) {
+            return None;
+        }
+        if relative.file_name().is_some_and(|name| name == ".gitignore") {
+            self.ignored.clear();
+        }
+        Some(match path.strip_prefix(&self.session_root) {
+            Ok(inside) if inside.as_os_str().is_empty() => return None,
+            Ok(inside) => Place::Session(slashes(inside)),
+            Err(_) => Place::Elsewhere,
+        })
     }
-    map
+
+    fn is_noise(&mut self, relative: &Path) -> bool {
+        let mut prefix = PathBuf::new();
+        for component in relative.components() {
+            let Component::Normal(name) = component else { continue };
+            prefix.push(name);
+            let name = name.to_string_lossy();
+            if name == ".git" || name == ".DS_Store" {
+                return true;
+            }
+            if BUSY_DIRS.contains(&name.as_ref()) && self.is_ignored(&prefix) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_ignored(&mut self, dir: &Path) -> bool {
+        if let Some(known) = self.ignored.get(dir) {
+            return *known;
+        }
+        let ignored = self.repo.as_ref().map_or(true, |repo| {
+            let dir = format!("{}/", slashes(dir));
+            repo.git()
+                // check-ignore rejects the literal mode used everywhere else.
+                .run(&["--no-literal-pathspecs", "check-ignore", "--quiet", "--", &dir])
+                .is_ok_and(|output| output.success)
+        });
+        self.ignored.insert(dir.to_path_buf(), ignored);
+        ignored
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePair {
+    old_path: String,
+    new_path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WatchBatch {
+    /// `create`, `delete`, `rename` or `change`; `batch` for a mixture, and
+    /// `git` when no path inside the session folder changed.
+    pub event_type: &'static str,
+    pub paths: Vec<String>,
+    pub reload_dirs: Vec<String>,
+    pub path_kinds: BTreeMap<String, &'static str>,
+    pub rename_pairs: Vec<RenamePair>,
+    pub rescan: bool,
 }
 
 #[derive(Default)]
-struct RenameAccumulator {
-    pairs: Vec<(String, String)>,
-    from_paths: Vec<String>,
-    to_paths: Vec<String>,
+struct Collected {
+    relevant: bool,
+    rescan: bool,
+    changes: BTreeSet<Change>,
+    paths: BTreeSet<String>,
+    reload_dirs: BTreeSet<String>,
+    renames: Vec<(String, String)>,
+    renamed_from: Vec<String>,
+    renamed_to: Vec<String>,
 }
 
-impl RenameAccumulator {
-    fn push_event(&mut self, event: &Event, worktree_root: &Path) {
-        let relative_paths = event.paths.iter()
-            .filter(|path| path.starts_with(worktree_root))
-            .filter_map(|path| to_relative_path(worktree_root, path))
-            .collect::<Vec<_>>();
+impl Collected {
+    fn add(&mut self, scope: &mut Scope, event: &Event) {
+        if event.need_rescan() {
+            self.relevant = true;
+            self.rescan = true;
+            return;
+        }
+        let Some(change) = Change::of(&event.kind) else { return };
+        let mut inside = Vec::new();
+        for path in &event.paths {
+            let Some(place) = scope.place(path) else { continue };
+            // A folder counts as edited whenever an entry in it changes, and that
+            // entry has its own event.
+            if change == Change::Edit && place != Place::Git && path.is_dir() {
+                continue;
+            }
+            self.relevant = true;
+            if let Place::Session(relative) = place {
+                inside.push(relative);
+            }
+        }
+        if inside.is_empty() {
+            return;
+        }
 
+        self.changes.insert(change);
+        if change != Change::Edit {
+            for path in &inside {
+                let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                self.reload_dirs.insert(parent.to_string());
+            }
+        }
         match event.kind {
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if relative_paths.len() >= 2 => {
-                self.pairs.push((relative_paths[0].clone(), relative_paths[1].clone()));
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if inside.len() == 2 => {
+                self.renames.push((inside[0].clone(), inside[1].clone()));
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                self.from_paths.extend(relative_paths);
+                self.renamed_from.extend(inside.iter().cloned());
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-                self.to_paths.extend(relative_paths);
+                self.renamed_to.extend(inside.iter().cloned());
             }
             _ => {}
         }
+        self.paths.extend(inside);
     }
 
-    fn into_json_pairs(mut self) -> Vec<serde_json::Value> {
-        let count = self.from_paths.len().min(self.to_paths.len());
-        for index in 0..count {
-            self.pairs.push((self.from_paths[index].clone(), self.to_paths[index].clone()));
+    fn into_batch(mut self, session_root: &Path) -> WatchBatch {
+        // The two halves can only be matched when none is missing.
+        if self.renamed_from.len() == self.renamed_to.len() {
+            self.renames.extend(self.renamed_from.into_iter().zip(self.renamed_to));
         }
-        self.pairs
-            .into_iter()
-            .map(|(old_path, new_path)| serde_json::json!({
-                "oldPath": old_path,
-                "newPath": new_path,
-            }))
-            .collect()
+        let path_kinds = self
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let metadata = fs::metadata(session_root.join(path)).ok()?;
+                Some((path.clone(), if metadata.is_dir() { "dir" } else { "file" }))
+            })
+            .collect();
+        WatchBatch {
+            event_type: match (self.changes.len(), self.changes.first()) {
+                _ if self.rescan => "batch",
+                (0, _) | (_, None) => "git",
+                (1, Some(change)) => change.name(),
+                _ => "batch",
+            },
+            paths: self.paths.into_iter().collect(),
+            reload_dirs: self.reload_dirs.into_iter().collect(),
+            path_kinds,
+            rename_pairs: self
+                .renames
+                .into_iter()
+                .map(|(old_path, new_path)| RenamePair { old_path, new_path })
+                .collect(),
+            rescan: self.rescan,
+        }
     }
 }
 
-fn collect_reload_dirs(event_type: &str, worktree_paths: &[String]) -> Vec<String> {
-    if event_type != "create" && event_type != "delete" && event_type != "rename" {
-        return Vec::new();
+fn collect_batch(scope: &mut Scope, events: &Receiver<Event>, first: Event) -> Collected {
+    let started = Instant::now();
+    let mut collected = Collected::default();
+    collected.add(scope, &first);
+    while collected.relevant {
+        let left = MAX_BATCH.saturating_sub(started.elapsed()).min(QUIET);
+        if left.is_zero() {
+            break;
+        }
+        match events.recv_timeout(left) {
+            Ok(next) => collected.add(scope, &next),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
     }
-
-    let mut dirs = worktree_paths
-        .iter()
-        .map(|path| parent_dir_for_relative_path(path))
-        .collect::<Vec<_>>();
-    dirs.sort();
-    dirs.dedup();
-    dirs
+    collected
 }
 
-fn emit_refresh(
-    app: &tauri::AppHandle,
-    session_id: &str,
-    reason: &str,
-    event_type: &str,
-    paths: &[String],
-    reload_dirs: &[String],
-    path_kinds: serde_json::Map<String, serde_json::Value>,
-    rename_pairs: Vec<serde_json::Value>,
-) {
-    let _ = app.emit(
-        "scm-refresh-requested",
-        serde_json::json!({
-            "session_id": session_id,
-            "reason": reason,
-            "event_type": event_type,
-            "paths": paths,
-            "reload_dirs": reload_dirs,
-            "path_kinds": path_kinds,
-            "rename_pairs": rename_pairs,
-        }),
-    );
+/// Watching ends when the returned watcher is dropped.
+fn watch(
+    workdir: &str,
+    report: impl Fn(WatchBatch) + Send + 'static,
+) -> GitResult<RecommendedWatcher> {
+    let mut scope = Scope::new(workdir)?;
+    let (sender, events) = mpsc::channel::<Event>();
+    let failed = |error: notify::Error| GitError::with("watchFailed", error.to_string());
+    let mut watcher = RecommendedWatcher::new(
+        move |result| {
+            if let Ok(event) = result {
+                let _ = sender.send(event);
+            }
+        },
+        Config::default(),
+    )
+    .map_err(failed)?;
+
+    watcher.watch(&scope.watch_root, RecursiveMode::Recursive).map_err(failed)?;
+    // A linked worktree keeps its git state outside the folder. Losing one of
+    // these only delays a refresh, so a failure is not fatal.
+    if let Some(git_dir) = scope.git_dir.as_ref().filter(|dir| !dir.starts_with(&scope.watch_root)) {
+        let _ = watcher.watch(git_dir, RecursiveMode::Recursive);
+    }
+    if let Some(common) = scope
+        .common_dir
+        .as_ref()
+        .filter(|dir| !dir.starts_with(&scope.watch_root) && scope.git_dir.as_ref() != Some(*dir))
+    {
+        let _ = watcher.watch(common, RecursiveMode::NonRecursive);
+        let _ = watcher.watch(&common.join("refs"), RecursiveMode::Recursive);
+    }
+
+    thread::spawn(move || {
+        while let Ok(first) = events.recv() {
+            let collected = collect_batch(&mut scope, &events, first);
+            if collected.relevant {
+                report(collected.into_batch(&scope.session_root));
+            }
+        }
+    });
+    Ok(watcher)
 }
 
 #[tauri::command]
@@ -300,114 +382,133 @@ pub async fn start_git_watch(
     watchers: tauri::State<'_, GitWatcherMap>,
     session_id: String,
     workdir: String,
-) -> Result<(), String> {
-    let expanded = expand_path(&workdir);
-    let (worktree_root, git_dir, watch_targets) = resolve_git_watch_targets(&expanded)?;
-    if watch_targets.is_empty() {
-        return Ok(());
-    }
-    let session_key = session_id.trim().to_string();
-    if session_key.is_empty() {
-        return Err("缺少 session id".into());
-    }
-
-    let mut map = watchers
-        .lock()
-        .map_err(|_| "无法获取 Git watcher 状态".to_string())?;
-    map.remove(&session_key);
-
-    let app_handle = app.clone();
-    let debounce_session = session_key.clone();
-    let (event_tx, event_rx) = mpsc::channel::<Event>();
-    let mut watcher = RecommendedWatcher::new(
-        move |result| {
-            if let Ok(event) = result {
-                let _ = event_tx.send(event);
-            }
-        },
-        Config::default(),
-    )
-    .map_err(|e| e.to_string())?;
-
-    for target in &watch_targets {
-        let mode = if target.is_dir() {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-        watcher.watch(target, mode).map_err(|e| e.to_string())?;
-    }
-
-    thread::spawn(move || {
-        loop {
-            let first = match event_rx.recv() {
-                Ok(event) => event,
-                Err(_) => break,
-            };
-
-            if !should_emit_for_event(&worktree_root, &git_dir, &first) {
-                continue;
-            }
-
-            let mut reason = format!("{:?}", first.kind);
-            let mut event_type = classify_event_type(&first, &worktree_root, &git_dir);
-            let mut paths = collect_worktree_paths(&worktree_root, &first);
-            let mut reload_dirs = collect_reload_dirs(&event_type, &paths);
-            let mut rename_accumulator = RenameAccumulator::default();
-            if event_type == "rename" {
-                rename_accumulator.push_event(&first, &worktree_root);
-            }
-            loop {
-                match event_rx.recv_timeout(WATCH_DEBOUNCE) {
-                    Ok(next) => {
-                        if should_emit_for_event(&worktree_root, &git_dir, &next) {
-                            reason = format!("{:?}", next.kind);
-                            let next_event_type = classify_event_type(&next, &worktree_root, &git_dir);
-                            if event_type != next_event_type {
-                                event_type = "batch".to_string();
-                            }
-                            let next_paths = collect_worktree_paths(&worktree_root, &next);
-                            paths.extend(next_paths.iter().cloned());
-                            reload_dirs.extend(collect_reload_dirs(&next_event_type, &next_paths));
-                            if next_event_type == "rename" {
-                                rename_accumulator.push_event(&next, &worktree_root);
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            }
-
-            paths.sort();
-            paths.dedup();
-            reload_dirs.sort();
-            reload_dirs.dedup();
-            let path_kinds = collect_path_kinds(&worktree_root, &paths);
-            let rename_pairs = rename_accumulator.into_json_pairs();
-            emit_refresh(&app_handle, &debounce_session, &reason, &event_type, &paths, &reload_dirs, path_kinds, rename_pairs);
-        }
-    });
-
-    map.insert(session_key.clone(), watcher);
-    drop(map);
-    emit_refresh(&app, &session_key, "watch-started", "git", &[], &[], serde_json::Map::new(), Vec::new());
-    Ok(())
+) -> GitResult<()> {
+    let watchers = watchers.inner().clone();
+    blocking(move || {
+        let session = session_id.clone();
+        let watcher = watch(&workdir, move |batch| {
+            let mut payload = serde_json::to_value(batch).unwrap_or_default();
+            payload["session_id"] = session.clone().into();
+            let _ = app.emit("scm-refresh-requested", payload);
+        })?;
+        watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id, watcher);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn stop_git_watch(
     watchers: tauri::State<'_, GitWatcherMap>,
     session_id: String,
-) -> Result<(), String> {
-    let session_key = session_id.trim().to_string();
-    if session_key.is_empty() {
-        return Ok(());
+) -> GitResult<()> {
+    let removed = watchers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&session_id);
+    // Closing the handles can take a moment, so it happens outside the lock.
+    drop(removed);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::exec::testing::{git_in, TempRepo};
+    use super::*;
+
+    fn session(path: &str) -> Option<Place> {
+        Some(Place::Session(path.into()))
     }
 
-    let mut map = watchers
-        .lock()
-        .map_err(|_| "无法获取 Git watcher 状态".to_string())?;
-    map.remove(&session_key);
-    Ok(())
+    #[test]
+    fn sorts_paths_by_place() {
+        let temp = TempRepo::with_commit();
+        temp.write(".gitignore", "node_modules/\n");
+        temp.write("app/node_modules/x.js", "");
+        temp.write("app/build/tracked.js", "");
+        let mut scope = Scope::new(&temp.dir.join("app").to_string_lossy()).unwrap();
+        let root = canonical(&temp.dir);
+        let mut place = |path: &str| scope.place(&root.join(path));
+
+        assert_eq!(place("app/src/x.ts"), session("src/x.ts"));
+        assert_eq!(place("app/build/tracked.js"), session("build/tracked.js"));
+        assert_eq!(place("app/node_modules/x.js"), None);
+        assert_eq!(place("other/y.ts"), Some(Place::Elsewhere));
+        assert_eq!(place(".git/index"), Some(Place::Git));
+        assert_eq!(place(".git/refs/heads/main"), Some(Place::Git));
+        assert_eq!(place(".git/index.lock"), None);
+        assert_eq!(place(".git/objects/ab/cd"), None);
+        assert_eq!(place(".git/worktrees/other/index"), None);
+    }
+
+    fn start(dir: &Path) -> (RecommendedWatcher, Receiver<WatchBatch>) {
+        let (sender, batches) = mpsc::channel();
+        let watcher = watch(&dir.to_string_lossy(), move |batch| {
+            let _ = sender.send(batch);
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        (watcher, batches)
+    }
+
+    /// The first batch that matches. Creating the fixture can produce others.
+    fn wait_for(batches: &Receiver<WatchBatch>, matches: impl Fn(&WatchBatch) -> bool) -> WatchBatch {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let batch = batches.recv_timeout(left).expect("no matching batch");
+            if matches(&batch) {
+                return batch;
+            }
+        }
+    }
+
+    #[test]
+    fn reports_edits_in_place_and_commits() {
+        let temp = TempRepo::with_commit();
+        let (_watcher, batches) = start(&temp.dir);
+        temp.write("a.txt", "edited in place\n");
+        let batch = wait_for(&batches, |batch| batch.paths == ["a.txt"]);
+        assert_eq!(batch.path_kinds.get("a.txt"), Some(&"file"));
+
+        temp.commit_all("from outside");
+        wait_for(&batches, |batch| batch.event_type == "git" && batch.paths.is_empty());
+    }
+
+    #[test]
+    fn constant_writing_does_not_hold_back_updates() {
+        let temp = TempRepo::with_commit();
+        let (_watcher, batches) = start(&temp.dir);
+        let file = temp.dir.join("busy.txt");
+        let writer = thread::spawn(move || {
+            for n in 0..40 {
+                let _ = fs::write(&file, n.to_string());
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let started = Instant::now();
+        wait_for(&batches, |batch| batch.paths == ["busy.txt"]);
+        assert!(started.elapsed() < Duration::from_millis(3000));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn linked_worktrees_and_plain_folders_are_watched() {
+        let temp = TempRepo::with_commit();
+        let linked = temp.base.join("linked");
+        temp.git(&["worktree", "add", "-q", "-b", "work", &linked.to_string_lossy()]);
+        let (watcher, batches) = start(&linked);
+        git_in(&linked, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        wait_for(&batches, |batch| batch.event_type == "git");
+        drop(watcher);
+
+        let plain = temp.base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let (_watcher, batches) = start(&plain);
+        fs::write(plain.join("n.txt"), "1").unwrap();
+        wait_for(&batches, |batch| batch.paths == ["n.txt"]);
+    }
 }

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { useExplorerStore } from "./explorerStore";
+import { useScmStore } from "./scmStore";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { getI18n } from "../i18n";
 import { mirroredPersistStorage } from "./persistStorage";
@@ -22,15 +23,17 @@ export type WaitingReason = "permission" | "done";
 
 export interface DiffFile {
   path: string;
-  type: "added" | "modified" | "deleted";
+  type: "added" | "modified" | "deleted" | "renamed";
   additions: number;
   deletions: number;
   binary?: boolean;
-  note?: string;
+  oldPath?: string;
   hunks: DiffHunk[];
 }
 
 export interface DiffHunk {
+  /// 后端给出的内容指纹；缺失表示该 hunk 未完整显示，不能对其执行操作
+  id?: string;
   header: string;
   lines: DiffLine[];
 }
@@ -40,6 +43,7 @@ export interface DiffLine {
   content: string;
   oldLineNo?: number;
   newLineNo?: number;
+  noNewline?: boolean;
 }
 
 /// "worktree": own worktree created by Code Bar. "existing": a worktree the user already had.
@@ -278,6 +282,7 @@ export const useSessionStore = create<SessionStore>()(
         // 同时回收该 session 的 explorer 缓存（目录项 + 节点图），
         // 否则它们会一直留在内存里直到进程退出。
         useExplorerStore.getState().removeSessionData(id);
+        useScmStore.getState().removeSessionData(id);
         set((state) => {
           const sessions = state.sessions.filter((s) => s.id !== id);
           const activeSessionId =

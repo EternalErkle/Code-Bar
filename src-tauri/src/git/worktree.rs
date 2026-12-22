@@ -73,11 +73,11 @@ fn unique_worktree_path(repo: &Path, base_dir: &str, slug: &str) -> String {
     let registered: Vec<String> = list_worktrees(repo)
         .unwrap_or_default()
         .iter()
-        .map(|worktree| normalize_expanded_path(&worktree.path))
+        .map(|worktree| comparable_path(Path::new(&worktree.path)))
         .collect();
     let mut candidate = format!("{base_dir}/{slug}");
     let mut suffix = 2_u32;
-    while Path::new(&candidate).exists() || registered.contains(&normalize_expanded_path(&candidate)) {
+    while Path::new(&candidate).exists() || registered.contains(&comparable_path(Path::new(&candidate))) {
         candidate = format!("{base_dir}/{slug}-{suffix}");
         suffix += 1;
     }
@@ -169,9 +169,16 @@ fn resolve_commit(dir: &Path, revision: &str) -> Option<String> {
 
 // ── Worktree ownership ────────────────────────────────────────────
 
-/// Canonical form for comparing paths that may differ in case, separators or links.
+/// Canonical form for comparing paths that may differ in case, separators, links or Windows
+/// short names. For a missing path, the part that still exists is resolved.
 fn comparable_path(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = path
+        .ancestors()
+        .find_map(|dir| {
+            let real = fs::canonicalize(dir).ok()?;
+            Some(real.join(path.strip_prefix(dir).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf());
     let text = resolved.to_string_lossy();
     normalize_expanded_path(text.strip_prefix(r"\\?\").unwrap_or(&text))
 }
@@ -531,7 +538,7 @@ fn create_isolation(
     let repo_key = format!("{}/", comparable_path(repo).trim_end_matches('/'));
     let mut unusable = Vec::new();
     for (index, base_dir) in bases.iter().enumerate() {
-        if normalize_expanded_path(&base_dir.to_string_lossy()).starts_with(&repo_key) {
+        if comparable_path(base_dir).starts_with(&repo_key) {
             return fail("locationInsideRepo", base_dir.to_string_lossy());
         }
         if let Err(reason) = prepare_worktree_base(base_dir) {
@@ -774,10 +781,10 @@ fn remove_worktree(input: &RemoveWorktreeInput) -> Result<(), WorktreeError> {
     }
 
     let registered = list_worktrees(repo).map(|worktrees| {
-        let wanted = normalize_expanded_path(&worktree_path);
+        let wanted = comparable_path(worktree);
         worktrees
             .iter()
-            .any(|entry| normalize_expanded_path(&entry.path) == wanted)
+            .any(|entry| comparable_path(Path::new(&entry.path)) == wanted)
     });
     let deregistered = match registered {
         Ok(false) if trash.is_none() => Ok(()),
@@ -1111,6 +1118,15 @@ mod tests {
             .branches
             .iter()
             .any(|branch| branch.name == "feature" && branch.checked_out_at.is_some()));
+    }
+
+    #[test]
+    fn missing_paths_compare_by_their_existing_part() {
+        let repo = TempRepo::new("compare");
+        assert_eq!(
+            comparable_path(&repo.repo.join("..").join("gone").join("deeper")),
+            comparable_path(&repo.root.join("gone").join("deeper"))
+        );
     }
 
     #[test]

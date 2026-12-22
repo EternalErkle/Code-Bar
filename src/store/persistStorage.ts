@@ -1,4 +1,5 @@
 import type { StateStorage } from "zustand/middleware";
+import { isSameFolder } from "../services/paths";
 
 const PERSIST_KEYS = [
   "code-bar-sessions",
@@ -208,7 +209,7 @@ function matchesDeletedWorkspace(
   return deleted.workspaceRefs.some((ref) => {
     if (ref.workspaceId !== workspace.id) return false;
     const deletedPath = normalizePath(ref.path);
-    return !deletedPath || deletedPath === normalizePath(workspace.path);
+    return !deletedPath || isSameFolder(deletedPath, normalizePath(workspace.path));
   });
 }
 
@@ -423,19 +424,20 @@ export async function bootstrapPersistState(): Promise<void> {
 const UI_STATE_WRITE_DELAY = 400;
 const pendingUiStateWrites = new Map<string, string>();
 let uiStateFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let sentUiStateWrites: Promise<unknown> = Promise.resolve();
 
 function flushUiStateWrites(): Promise<void> {
   if (uiStateFlushTimer) {
     clearTimeout(uiStateFlushTimer);
     uiStateFlushTimer = null;
   }
-  if (pendingUiStateWrites.size === 0) return Promise.resolve();
-
   const entries = [...pendingUiStateWrites.entries()];
   pendingUiStateWrites.clear();
-  return Promise.all(
-    entries.map(([key, value]) => invokeSafe("save_ui_state", { key, value }))
-  ).then(() => undefined);
+  sentUiStateWrites = Promise.all([
+    sentUiStateWrites,
+    ...entries.map(([key, value]) => invokeSafe("save_ui_state", { key, value })),
+  ]);
+  return sentUiStateWrites.then(() => undefined);
 }
 
 /// Resolves once every pending write has reached the backend.

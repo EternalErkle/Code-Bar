@@ -3,6 +3,7 @@ import { isSameFolder } from "./paths";
 import { deleteProjectContext, recordClosedSession } from "./projectContext";
 import { sanitizeRunnerConfig, useSettingsStore } from "../store/settingsStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
+import { useWidgetTerminalStore } from "../store/widgetTerminalStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { projectRepos, useWorkspaceStore, type Workspace } from "../store/workspaceStore";
 
@@ -187,6 +188,7 @@ export type RemovalChoice = "keep" | "keepBranch" | "deleteAll";
 export interface UnsavedWork {
   dirty: number;
   untracked: number;
+  ignored: number;
   unpushed: number;
   detached: number;
 }
@@ -241,6 +243,13 @@ export function findFolderUser(session: ClaudeSession, removedIds: string[]): Cl
   );
 }
 
+/// Ends the CLI and the side-panel shells, which all keep the session folder in use.
+async function stopProcesses(session: ClaudeSession): Promise<void> {
+  const shells = useWidgetTerminalStore.getState().bySessionId[session.id]?.terminals ?? [];
+  await Promise.all([session.id, ...shells.map((shell) => shell.id)]
+    .map((sessionId) => invoke("stop_pty_session", { sessionId })));
+}
+
 async function removeOne(
   session: ClaudeSession,
   workspace: Workspace,
@@ -249,19 +258,27 @@ async function removeOne(
 ): Promise<void> {
   const deletesFolder = choice !== "keep" && ownsFolder(session);
   if (inTauri()) {
-    // The CLI must be gone before its folder is touched.
-    await invoke("stop_pty_session", { sessionId: session.id }).catch((error) => {
+    // Everything running there must be gone before the folder is touched.
+    await stopProcesses(session).catch((error) => {
       if (deletesFolder) throw toLifecycleError(error, "stopFailed");
       warn("stopping the terminal")(error);
     });
     if (deletesFolder) {
-      await invoke("stop_git_watch", { sessionId: session.id }).catch(warn("stopping the watcher"));
+      const wasWatched = await invoke<boolean>("stop_git_watch", { sessionId: session.id })
+        .catch(warn("stopping the watcher"));
       await invoke("teardown_session_worktree", {
         input: {
           ...toRemovalTarget(session, workspace),
           deleteBranch: choice === "deleteAll" && session.ownsBranch === true,
-          acknowledged: acknowledged ?? { dirty: 0, untracked: 0, unpushed: 0, detached: 0 },
+          acknowledged: acknowledged ?? { dirty: 0, untracked: 0, ignored: 0, unpushed: 0, detached: 0 },
         },
+      }).catch((error) => {
+        // The session stays, and so must its live refresh.
+        if (wasWatched) {
+          void invoke("start_git_watch", { sessionId: session.id, workdir: session.workdir })
+            .catch(warn("restarting the watcher"));
+        }
+        throw error;
       });
     }
     await recordClosedSession(session, session.repoPath ?? workspace.path).catch(warn("saving the history entry"));
@@ -299,6 +316,8 @@ export async function removeSessions(
   preflight: RemovalPreflight[],
 ): Promise<RemovalFailure[]> {
   const failures: RemovalFailure[] = [];
+  // Two sessions of the group can share a folder. A failed stop is reported by removeOne.
+  if (choice !== "keep" && inTauri()) await Promise.allSettled(sessions.map(stopProcesses));
   for (const session of sessions) {
     const acknowledged = preflight.find((entry) => entry.sessionId === session.id)?.work;
     try {

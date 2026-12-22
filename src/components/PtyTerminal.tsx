@@ -10,6 +10,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { ChevronDown, ChevronUp, RotateCw, Search, X } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { useAppI18n } from "../i18n";
+import { flushUiState } from "../store/persistStorage";
 import { useSettingsStore, isGlassTheme, type ThemeMode } from "../store/settingsStore";
 
 interface PtyStartResult {
@@ -141,6 +142,7 @@ function stopGeneration(sessionId: string, generation: number) {
 
 const PTY_ERROR_CODES = [
   "stopTimeout", "unsafeShellArgument", "shuttingDown", "notRunning", "imageTooLarge", "imageUnsupported",
+  "folderMissing",
 ];
 
 /// 后端以错误码返回可预期的失败，其余情况原样显示
@@ -368,8 +370,10 @@ export function PtyTerminal({
     container.addEventListener("paste", pasteHandler, true);
 
     // 键盘输入 → 发给 PTY（base64 编码）
+    // 逐个发送：后端并行处理各次调用，同时发出会打乱按键顺序
+    let writes: Promise<unknown> = Promise.resolve();
     term.onData((data: string) => {
-      writePtyData(sessionId, data).catch(() => {});
+      writes = writes.then(() => writePtyData(sessionId, data)).catch(() => {});
     });
 
     return () => {
@@ -517,7 +521,8 @@ export function PtyTerminal({
       // 打印启动提示，方便调试确认实际启动的命令
       term?.writeln(`\x1b[90m$ ${[command, ...args, ...(prompt ? ["<prompt>"] : [])].join(" ")}\x1b[0m`);
 
-      void listenersReadyRef.current
+      // 启动时后端会读取已保存的项目设置
+      void Promise.all([listenersReadyRef.current, flushUiState()])
         .then(() => {
           if (launchTokenRef.current !== launchToken) return null;
           return invoke<PtyStartResult>("start_pty_session", {
@@ -670,6 +675,7 @@ export function PtyTerminal({
       {/* xterm canvas */}
       <div
         ref={containerRef}
+        dir="ltr"
         style={{ width: "100%", flex: 1, minHeight: 0, background: termBg }}
       />
 

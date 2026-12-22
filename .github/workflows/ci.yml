@@ -14,6 +14,22 @@ permissions:
   contents: read
 
 jobs:
+  macos:
+    name: macOS compile check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Tauri needs the frontend folder to exist at compile time.
+      - name: Compile
+        run: mkdir -p dist && cd src-tauri && cargo check --locked
+
   check:
     name: Windows checks
     runs-on: windows-latest

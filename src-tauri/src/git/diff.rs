@@ -292,7 +292,11 @@ fn quote_path(prefix: &str, path: &str) -> String {
 /// A patch holding one hunk. Added and deleted files keep git's own header. For
 /// other files the header is rebuilt, because the original may also carry a
 /// rename or a mode change that the user did not select.
-pub fn single_hunk_patch(patch: &RawPatch, hunk: &RawHunk, repo_path: &str) -> Vec<u8> {
+///
+/// Git starts looking at the line of the new side, which is off by whatever earlier hunks
+/// add or remove. In a file with repeated blocks that can be a different block, so both
+/// sides name the line in the version being patched.
+pub fn single_hunk_patch(patch: &RawPatch, hunk: &RawHunk, repo_path: &str, reverse: bool) -> Vec<u8> {
     let preamble = &patch.preambles[hunk.section];
     let mut bytes = if preamble_has(preamble, "new file mode ")
         || preamble_has(preamble, "deleted file mode ")
@@ -303,7 +307,13 @@ pub fn single_hunk_patch(patch: &RawPatch, hunk: &RawHunk, repo_path: &str) -> V
         let new = quote_path("b/", repo_path);
         format!("diff --git {old} {new}\n--- {old}\n+++ {new}\n").into_bytes()
     };
-    bytes.extend_from_slice(&hunk.header);
+    match parse_hunk_header(&hunk.header) {
+        Some((old_start, old_count, new_start, new_count)) if old_count > 0 && new_count > 0 => {
+            let start = if reverse { new_start } else { old_start };
+            bytes.extend(format!("@@ -{start},{old_count} +{start},{new_count} @@\n").bytes());
+        }
+        _ => bytes.extend_from_slice(&hunk.header),
+    }
     for line in &hunk.body {
         bytes.extend_from_slice(line);
     }

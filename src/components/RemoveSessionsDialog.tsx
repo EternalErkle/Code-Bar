@@ -147,7 +147,9 @@ export function RemoveSessionsDialog({
             return;
           }
           if (e.key !== "Tab") return;
-          const items = [...e.currentTarget.querySelectorAll<HTMLElement>("input:not(:disabled), button:not(:disabled)")];
+          // A radio group is one tab stop: its checked option.
+          const items = [...e.currentTarget.querySelectorAll<HTMLElement>("input:not(:disabled), button:not(:disabled)")]
+            .filter((item) => !(item instanceof HTMLInputElement && item.type === "radio" && !item.checked));
           const edge = e.shiftKey ? items[0] : items[items.length - 1];
           if (items.length > 0 && (document.activeElement === edge || document.activeElement === e.currentTarget)) {
             e.preventDefault();
@@ -204,6 +206,7 @@ export function RemoveSessionsDialog({
               <ul style={{ ...textStyle, paddingInlineStart: 18 }}>
                 <li>{t("isolation.remove.dirty", { files: total("dirty") })}</li>
                 <li>{t("isolation.remove.untracked", { files: total("untracked") })}</li>
+                {total("ignored") > 0 && <li>{t("isolation.remove.ignored", { files: total("ignored") })}</li>}
                 <li>{t("isolation.remove.unpushed", { commits: total("unpushed") })}</li>
                 {total("detached") > 0 && <li>{t("isolation.remove.detached", { commits: total("detached") })}</li>}
               </ul>

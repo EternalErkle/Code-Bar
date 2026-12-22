@@ -29,6 +29,7 @@ const ERR_STOP_TIMEOUT: &str = "stopTimeout";
 const ERR_UNSAFE_ARGUMENT: &str = "unsafeShellArgument";
 const ERR_SHUTTING_DOWN: &str = "shuttingDown";
 const ERR_NOT_RUNNING: &str = "notRunning";
+const ERR_FOLDER_MISSING: &str = "folderMissing";
 
 /// 获取锁并在中毒时恢复。
 ///
@@ -615,6 +616,8 @@ fn dispatch_output(
             serde_json::json!({ "session_id": session_id, "data": b64 }),
         );
 
+        crate::session_activity::output(session_id);
+
         // 检测 CLI 状态特征
         if crate::session_lifecycle::take_permission_prompt(session_id) {
             stripper.clear();
@@ -829,6 +832,10 @@ pub async fn start_pty_session(
     // 解析 CLI 路径和清理旧会话都会阻塞
     tokio::task::spawn_blocking(move || {
         let workdir = expand_path(&workdir);
+        // portable-pty would silently use the home folder instead.
+        if !std::path::Path::new(&workdir).is_dir() {
+            return Err(ERR_FOLDER_MISSING.to_string());
+        }
         let runner_type = env
             .as_ref()
             .and_then(|pairs| {
@@ -848,6 +855,13 @@ pub async fn start_pty_session(
                     .unwrap_or_default()
                     .to_string()
             });
+
+        // Hook events of a CLI started in a side terminal must not be matched to the session
+        // that runs in the same folder.
+        let pairs = env.get_or_insert_with(Vec::new);
+        if !pairs.iter().any(|(k, _)| k == "CODE_BAR_SESSION_ID") {
+            pairs.push(("CODE_BAR_SESSION_ID".to_string(), session_id.clone()));
+        }
 
         // Puts its own arguments in front, so it has to run before the command line is planned.
         crate::projects::apply_to_launch(&app, &session_id, &runner_type, &mut args, &mut env);

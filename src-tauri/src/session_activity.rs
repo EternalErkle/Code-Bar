@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Silence required before a session counts as idle.
+const MIN_QUIET: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 struct Activity {
     generation: u64,
@@ -16,6 +19,11 @@ struct Activity {
     idle_since: Option<Instant>,
     /// The input box may hold text that was never submitted.
     typed: bool,
+    /// Something was typed after the last Enter, so it is not part of the submitted prompt.
+    typed_since_enter: bool,
+    /// A CLI that works redraws its screen all the time. Hooks can keep a turn going after
+    /// it was reported as ended.
+    last_output: Option<Instant>,
     /// A prompt is on screen, so the next key answers it.
     awaiting_answer: bool,
 }
@@ -31,7 +39,7 @@ impl Activity {
     fn prompt_submitted(&mut self) {
         self.turn_started = true;
         self.idle_since = None;
-        self.typed = false;
+        self.typed = self.typed_since_enter;
         self.awaiting_answer = false;
     }
 
@@ -48,12 +56,16 @@ impl Activity {
         }
         if !std::mem::take(&mut self.awaiting_answer) {
             self.typed = true;
+            self.typed_since_enter = !bytes.ends_with(b"\r");
         }
     }
 
     fn is_idle(&self, min_idle: Duration, now: Instant) -> bool {
         !self.typed
             && !self.awaiting_answer
+            && self
+                .last_output
+                .is_none_or(|at| now.saturating_duration_since(at) >= MIN_QUIET)
             && self
                 .idle_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= min_idle)
@@ -107,6 +119,10 @@ pub fn awaiting_answer(session_id: &str) {
     update(session_id, |a| a.awaiting_answer = true);
 }
 
+pub fn output(session_id: &str) {
+    update(session_id, |a| a.last_output = Some(Instant::now()));
+}
+
 pub fn input(session_id: &str, bytes: &[u8]) {
     update(session_id, |a| a.input(bytes));
 }
@@ -154,6 +170,30 @@ mod tests {
         assert!(!idle_after_an_hour(&activity, start));
         activity.turn_ended(Some(false), start);
         assert!(!activity.is_idle(HOUR, start + HOUR / 2));
+        assert!(idle_after_an_hour(&activity, start));
+    }
+
+    #[test]
+    fn a_draft_typed_before_the_prompt_was_reported_is_kept() {
+        let start = Instant::now();
+        let mut activity = Activity::default();
+        activity.input(b"fix it");
+        activity.input(b"\r");
+        activity.input(b"and then");
+        activity.prompt_submitted();
+        activity.turn_ended(Some(false), start);
+        assert!(!idle_after_an_hour(&activity, start));
+    }
+
+    #[test]
+    fn a_session_that_still_prints_is_not_idle() {
+        let start = Instant::now();
+        let mut activity = Activity::default();
+        activity.prompt_submitted();
+        activity.turn_ended(Some(false), start);
+        activity.last_output = Some(start + HOUR - Duration::from_secs(5));
+        assert!(!idle_after_an_hour(&activity, start));
+        activity.last_output = Some(start + HOUR / 2);
         assert!(idle_after_an_hour(&activity, start));
     }
 

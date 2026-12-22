@@ -182,6 +182,14 @@ impl Exec {
         self
     }
 
+    /// For steps that write the work tree. Killing git halfway leaves a locked index and
+    /// a half-written folder behind.
+    pub fn uninterrupted(mut self) -> Self {
+        self.cancel = None;
+        self.timeout = Duration::MAX;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -511,6 +519,14 @@ impl Repo {
     }
 }
 
+/// Commands that take no path from the app. They run hooks or start other git commands,
+/// which would inherit the literal mode: a hook looking for "*.txt" would find nothing, and
+/// stash would leave the untracked files it saved in place.
+const PATTERN_COMMANDS: [&str; 11] = [
+    "check-ignore", "cherry-pick", "commit", "fetch", "merge", "pull", "push", "rebase", "revert",
+    "stash", "switch",
+];
+
 /// git with settings pinned, so the user's configuration cannot change output
 /// formats, open an editor or wait for a terminal prompt.
 fn base_command(dir: &Path) -> Command {
@@ -521,7 +537,7 @@ fn base_command(dir: &Path) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env_remove("GIT_LITERAL_PATHSPECS")
         .env("GIT_EDITOR", "true")
         .env("GIT_SEQUENCE_EDITOR", "true")
         .env("GIT_MERGE_AUTOEDIT", "no")
@@ -553,6 +569,9 @@ impl Git<'_> {
         let mut delays = LOCK_RETRY_DELAYS_MS.iter();
         loop {
             let mut command = base_command(self.dir);
+            if !args.first().is_some_and(|name| PATTERN_COMMANDS.contains(name)) {
+                command.env("GIT_LITERAL_PATHSPECS", "1");
+            }
             command.args(args);
             let output = self.exec.run(command, stdin)?;
             let locked = !output.success && {

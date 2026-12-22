@@ -148,7 +148,7 @@ async function runAction<T>(
   sessionId: string,
   name: string,
   task: (context: ActionContext) => Promise<T>,
-  options: { cancellable?: boolean } = {},
+  options: { cancellable?: boolean; progress?: boolean } = {},
 ): Promise<ScmResult<T>> {
   const session = getSession(sessionId);
   const { setFor, operationBySessionId } = useScmStore.getState();
@@ -165,7 +165,7 @@ async function runAction<T>(
   setFor("errorBySessionId", sessionId, null);
   let stopListening: (() => void) | null = null;
   try {
-    if (options.cancellable) {
+    if (options.cancellable || options.progress) {
       stopListening = await listen<{ operationId: string; line: string }>("scm-operation-progress", ({ payload }) => {
         const operation = useScmStore.getState().operationBySessionId[sessionId];
         if (operation?.id !== operationId || payload.operationId !== operationId) return;
@@ -353,12 +353,12 @@ export async function syncScm(sessionId: string) {
 
 export function mergeScmIntoBase(sessionId: string) {
   return runAction(sessionId, "merge", ({ workdir, baseBranch, operationId }) =>
-    invoke("scm_merge_into_base", { workdir, baseBranch, operationId }), { cancellable: true });
+    invoke("scm_merge_into_base", { workdir, baseBranch, operationId }), { progress: true });
 }
 
 export function updateScmFromBase(sessionId: string) {
   return runAction(sessionId, "merge", ({ workdir, baseBranch, operationId }) =>
-    invoke("scm_update_from_base", { workdir, baseBranch, operationId }), { cancellable: true });
+    invoke("scm_update_from_base", { workdir, baseBranch, operationId }), { progress: true });
 }
 
 export async function createScmPullRequest(
@@ -398,7 +398,7 @@ export function resolveAllScmConflicts(sessionId: string, entries: ScmStatusEntr
 
 export function continueScmOperation(sessionId: string) {
   return runAction(sessionId, "continue", ({ workdir, operationId }) =>
-    invoke("scm_continue_operation", { workdir, operationId }), { cancellable: true });
+    invoke("scm_continue_operation", { workdir, operationId }), { progress: true });
 }
 
 export function abortScmOperation(sessionId: string) {

@@ -106,6 +106,9 @@ export function ScmChanges({ sessionId, groups, untrackedTotal, busy }: {
     return <div className="scm-empty">{t("scm.noChanges")}</div>;
   }
 
+  // Git cannot restore a submodule this way, and would empty a file that was never committed.
+  const canDiscard = (file: ScmStatusEntry) => !file.submodule && file.kind !== "added";
+  const discardable = unstaged.filter(canDiscard);
   const openButton = (file: ScmStatusEntry) => file.kind !== "deleted" && !file.submodule && !isOutsideSession(file.path) && (
     <IconButton label={t("scm.openFile")} icon={<FileText size={12} />} onClick={() => openScmFileInEditor(sessionId, file.path)} />
   );
@@ -142,13 +145,17 @@ export function ScmChanges({ sessionId, groups, untrackedTotal, busy }: {
         "unstaged",
         t("scm.changes"),
         <>
-          <ConfirmButton label={t("scm.discardAll")} confirmLabel={t("scm.discardAllConfirm", { count: unstaged.length })} icon={<Undo2 size={12} />} disabled={busy} onConfirm={() => void discardScm(sessionId, unstaged, false)} />
+          {discardable.length > 0 && (
+            <ConfirmButton label={t("scm.discardAll")} confirmLabel={t("scm.discardAllConfirm", { count: discardable.length })} icon={<Undo2 size={12} />} disabled={busy} onConfirm={() => void discardScm(sessionId, discardable, false)} />
+          )}
           {stageButton(unstaged, t("scm.stageAll"))}
         </>,
         (file) => (
           <>
             {openButton(file)}
-            <ConfirmButton label={t("scm.discard")} confirmLabel={t("scm.confirmDiscard")} icon={<Undo2 size={12} />} disabled={busy} onConfirm={() => void discardScm(sessionId, [file], false)} />
+            {canDiscard(file) && (
+              <ConfirmButton label={t("scm.discard")} confirmLabel={t("scm.confirmDiscard")} icon={<Undo2 size={12} />} disabled={busy} onConfirm={() => void discardScm(sessionId, [file], false)} />
+            )}
             {stageButton([file], t("scm.stage"))}
           </>
         ),

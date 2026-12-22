@@ -14,6 +14,12 @@ import { useWorkspaceStore } from "./store/workspaceStore";
 
 document.documentElement.dataset.platform = IS_MACOS ? "macos" : "other";
 
+// The webview reloads on these keys, which would restart every running session.
+window.addEventListener("keydown", (event) => {
+  const reload = event.key === "F5" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r");
+  if (reload && !import.meta.env.DEV) event.preventDefault();
+});
+
 const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
 
 async function main() {

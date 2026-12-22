@@ -1,5 +1,6 @@
 import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView } from "@codemirror/view";
+import { useSyncExternalStore } from "react";
 import { useSettingsStore } from "../../store/settingsStore";
 
 const LIGHT_THEME = EditorView.theme({
@@ -29,8 +30,16 @@ export const BASE_THEME = EditorView.theme({
   ".cm-scroller": { fontFamily: "'JetBrains Mono', 'Fira Code', 'SF Mono', Consolas, monospace" },
 });
 
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+
+function onSystemThemeChange(notify: () => void) {
+  systemDark.addEventListener("change", notify);
+  return () => systemDark.removeEventListener("change", notify);
+}
+
 export function useEditorTheme() {
+  const systemIsDark = useSyncExternalStore(onSystemThemeChange, () => systemDark.matches);
   const mode = useSettingsStore((s) => s.settings.theme);
-  const dark = mode === "dark" || (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const dark = mode === "dark" || (mode === "system" && systemIsDark);
   return dark ? oneDark : LIGHT_THEME;
 }

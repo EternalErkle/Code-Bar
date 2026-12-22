@@ -67,10 +67,17 @@ pub fn worktree_slug(raw: &str) -> Option<String> {
 }
 
 /// 选一个尚未被占用的 worktree 目录，重名时追加序号
-fn unique_worktree_path(base_dir: &str, slug: &str) -> String {
+///
+/// Git refuses a path it still has registered, even when the folder is gone.
+fn unique_worktree_path(repo: &Path, base_dir: &str, slug: &str) -> String {
+    let registered: Vec<String> = list_worktrees(repo)
+        .unwrap_or_default()
+        .iter()
+        .map(|worktree| normalize_expanded_path(&worktree.path))
+        .collect();
     let mut candidate = format!("{base_dir}/{slug}");
     let mut suffix = 2_u32;
-    while Path::new(&candidate).exists() {
+    while Path::new(&candidate).exists() || registered.contains(&normalize_expanded_path(&candidate)) {
         candidate = format!("{base_dir}/{slug}-{suffix}");
         suffix += 1;
     }
@@ -448,6 +455,18 @@ fn attach_existing_worktree(
     })
 }
 
+/// `path` must be new. A failing post-checkout hook makes git report an error but keep the
+/// worktree, which no session would ever refer to.
+fn add_worktree(repo: &Path, path: &str, args: &[&str]) -> Result<String, WorktreeError> {
+    let mut full = vec!["worktree", "add"];
+    full.extend_from_slice(args);
+    let result = git(repo, &full);
+    if result.is_err() {
+        let _ = git(repo, &["worktree", "remove", "--force", path]);
+    }
+    result
+}
+
 fn create_isolation(
     input: CreateIsolationInput,
     bases: Vec<PathBuf>,
@@ -522,7 +541,7 @@ fn create_isolation(
         }
 
         // 重名时追加序号，而不是强删已存在的目录——它可能属于别的 session
-        let worktree_path = unique_worktree_path(&normalize_slashes(base_dir), &slug);
+        let worktree_path = unique_worktree_path(repo, &normalize_slashes(base_dir), &slug);
         let dir_name = worktree_path.rsplit('/').next().unwrap_or(&slug).to_string();
         let (branch, owns_branch, result) = match &checkout {
             Checkout::NewBranch { prefix, commit } => {
@@ -530,9 +549,10 @@ fn create_isolation(
                 if ref_exists(repo, &format!("refs/heads/{branch}")) {
                     return fail("branchExists", branch);
                 }
-                let result = git(
+                let result = add_worktree(
                     repo,
-                    &["worktree", "add", "--no-track", "-b", &branch, &worktree_path, commit],
+                    &worktree_path,
+                    &["--no-track", "-b", &branch, &worktree_path, commit],
                 );
                 if result.is_err() {
                     // git creates the branch before the checkout; do not leave it behind.
@@ -543,14 +563,15 @@ fn create_isolation(
             Checkout::Local(branch) => (
                 branch.clone(),
                 false,
-                git(repo, &["worktree", "add", &worktree_path, branch]),
+                add_worktree(repo, &worktree_path, &[&worktree_path, branch]),
             ),
             Checkout::Tracking { local, remote } => (
                 local.clone(),
                 false,
-                git(
+                add_worktree(
                     repo,
-                    &["worktree", "add", "--track", "-b", local, &worktree_path, remote],
+                    &worktree_path,
+                    &["--track", "-b", local, &worktree_path, remote],
                 ),
             ),
         };
@@ -577,6 +598,8 @@ pub struct UnsavedWork {
     /// Tracked files with staged or unstaged changes.
     dirty: u32,
     untracked: u32,
+    /// Files and folders git ignores, such as `.env` or build output.
+    ignored: u32,
     /// Commits on the session branch that no remote and not the base branch has.
     unpushed: u32,
     /// Commits of a detached HEAD that no branch or remote has.
@@ -605,12 +628,16 @@ pub struct RemovalPreflight {
     error: Option<WorktreeError>,
 }
 
-fn count_status(output: &str) -> (u32, u32) {
-    let (mut dirty, mut untracked) = (0, 0);
+fn count_status(output: &str) -> (u32, u32, u32) {
+    let (mut dirty, mut untracked, mut ignored) = (0, 0, 0);
     let mut records = output.split('\0').filter(|record| !record.is_empty());
     while let Some(record) = records.next() {
         if record.starts_with("??") {
             untracked += 1;
+            continue;
+        }
+        if record.starts_with("!!") {
+            ignored += 1;
             continue;
         }
         dirty += 1;
@@ -619,7 +646,7 @@ fn count_status(output: &str) -> (u32, u32) {
             records.next();
         }
     }
-    (dirty, untracked)
+    (dirty, untracked, ignored)
 }
 
 fn count_commits(dir: &Path, args: &[&str]) -> Result<u32, WorktreeError> {
@@ -646,9 +673,16 @@ fn inspect_work(target: &RemovalTarget) -> Result<UnsavedWork, WorktreeError> {
         }
         let status = git(
             worktree,
-            &["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
         )?;
-        (work.dirty, work.untracked) = count_status(&status);
+        (work.dirty, work.untracked, work.ignored) = count_status(&status);
         if current_branch(worktree).is_none() {
             work.detached =
                 count_commits(worktree, &["HEAD", "--not", "--branches", "--remotes"])?;
@@ -715,6 +749,7 @@ fn remove_worktree(input: &RemoveWorktreeInput) -> Result<(), WorktreeError> {
     let accepted = &input.acknowledged;
     if work.dirty > accepted.dirty
         || work.untracked > accepted.untracked
+        || work.ignored > accepted.ignored
         || work.detached > accepted.detached
         || (input.delete_branch && work.unpushed > accepted.unpushed)
     {
@@ -790,6 +825,9 @@ pub async fn setup_session_worktree(
 ) -> Result<SessionIsolation, WorktreeError> {
     blocking(move || {
         let location = non_empty(input.worktree_location.as_deref()).map(ToString::to_string);
+        if let Some(relative) = location.as_deref().filter(|path| !Path::new(&expand_path(path)).is_absolute()) {
+            return fail("locationNotAbsolute", relative);
+        }
         let repo = expand_path(&input.repo_path);
         let bases = worktree_base_candidates(Path::new(&repo), location.as_deref());
         create_isolation(input, bases, location.is_some())
@@ -918,17 +956,17 @@ mod tests {
         fs::create_dir_all(&base).expect("temp base");
         let base_str = base.to_string_lossy().to_string();
 
-        let first = unique_worktree_path(&base_str, "feature");
+        let first = unique_worktree_path(Path::new(&base_str), &base_str, "feature");
         assert!(first.ends_with("feature"), "unexpected first path: {first}");
 
         // 目录被占用后必须换一个新路径，而不是复用
         fs::create_dir_all(&first).expect("first dir");
-        let second = unique_worktree_path(&base_str, "feature");
+        let second = unique_worktree_path(Path::new(&base_str), &base_str, "feature");
         assert_ne!(first, second);
         assert!(second.ends_with("feature-2"), "unexpected second path: {second}");
 
         fs::create_dir_all(&second).expect("second dir");
-        let third = unique_worktree_path(&base_str, "feature");
+        let third = unique_worktree_path(Path::new(&base_str), &base_str, "feature");
         assert!(third.ends_with("feature-3"), "unexpected third path: {third}");
 
         let _ = fs::remove_dir_all(&base);
@@ -1076,6 +1114,33 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_deleted_by_hand_does_not_block_its_name() {
+        let repo = TempRepo::new("stale");
+        let first = repo.create(repo.input("login")).expect("create");
+        fs::remove_dir_all(&first.worktree_path).expect("delete by hand");
+        let second = repo.create(repo.input("login")).expect("create again");
+        assert!(second.worktree_path.ends_with("/login-2"));
+    }
+
+    #[test]
+    fn a_failing_checkout_hook_leaves_nothing_behind() {
+        let repo = TempRepo::new("hook");
+        let hooks = repo.repo.join(".git/hooks");
+        fs::create_dir_all(&hooks).expect("hooks");
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        assert_eq!(repo.create(repo.input("login")).unwrap_err().code, "gitFailed");
+        assert_eq!(list_worktrees(&repo.repo).expect("list").len(), 1);
+        let branches = git(&repo.repo, &["branch", "--format=%(refname:short)"]).expect("branches");
+        assert_eq!(branches, "main");
+    }
+
+    #[test]
     fn failures_are_reported_with_a_code() {
         let repo = TempRepo::new("errors");
         for name in ["missing", "--force"] {
@@ -1130,10 +1195,13 @@ mod tests {
         fs::create_dir(worktree.join("new")).expect("dir");
         fs::write(worktree.join("new/1.txt"), "").expect("file");
         fs::write(worktree.join("new/2.txt"), "").expect("file");
+        fs::write(repo.repo.join(".git/info/exclude"), ".env\n").expect("exclude");
+        fs::write(worktree.join(".env"), "secret").expect("file");
 
         let expected = UnsavedWork {
             dirty: 2,
             untracked: 2,
+            ignored: 1,
             unpushed: 1,
             detached: 0,
         };

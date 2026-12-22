@@ -40,7 +40,8 @@ fn custom_worktree_root(custom_root: Option<&str>) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(PathBuf::from(expand_path(trimmed)))
+    // Git and this app would resolve a relative path against different folders.
+    Some(PathBuf::from(expand_path(trimmed))).filter(|path| path.is_absolute())
 }
 
 /// Directories to create a repo's worktrees in, most preferred first. The caller moves on to
@@ -144,8 +145,13 @@ mod tests {
     fn custom_location_comes_first_and_the_sibling_folder_stays_available() {
         let repo = Path::new("/work/app");
         let key = repo_worktree_key(repo);
-        let bases = worktree_base_candidates(repo, Some("/big/wt"));
-        assert_eq!(bases.first(), Some(&PathBuf::from("/big/wt").join(&key)));
+        let custom = std::env::temp_dir().join("wt");
+        let bases = worktree_base_candidates(repo, custom.to_str());
+        assert_eq!(bases.first(), Some(&custom.join(&key)));
+        assert_eq!(
+            worktree_base_candidates(repo, Some("relative/wt")),
+            worktree_base_candidates(repo, None)
+        );
         assert_eq!(bases.last(), Some(&sibling_worktree_root(repo).join(&key)));
         assert_eq!(
             worktree_base_candidates(repo, Some("  ")),

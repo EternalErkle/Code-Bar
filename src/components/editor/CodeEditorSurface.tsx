@@ -161,5 +161,5 @@ function EditorInstance({ path, value, onChange, readOnly = false, stateId, reve
     onRevealed?.();
   }, [reveal, onRevealed]);
 
-  return <div ref={hostRef} style={{ flex: 1, minHeight: 0, background: "var(--ci-code-bg)", overflow: "hidden" }} />;
+  return <div ref={hostRef} dir="ltr" style={{ flex: 1, minHeight: 0, background: "var(--ci-code-bg)", overflow: "hidden" }} />;
 }

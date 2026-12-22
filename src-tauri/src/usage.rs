@@ -46,8 +46,11 @@ pub struct RunnerUsageSnapshot {
     pub plan: Option<String>,
     pub five_hour_used_percent: Option<f64>,
     pub five_hour_resets_at_ms: Option<i64>,
+    /// Real length of that window when the provider states it, such as "1d".
+    pub five_hour_label: Option<String>,
     pub seven_day_used_percent: Option<f64>,
     pub seven_day_resets_at_ms: Option<i64>,
+    pub seven_day_label: Option<String>,
     /// Weekly limits for single models, if the plan has them.
     pub model_limits: Vec<ModelUsageLimit>,
     pub credits_balance: Option<String>,
@@ -290,6 +293,7 @@ struct CodexRateLimit {
 struct CodexWindow {
     used_percent: Option<f64>,
     reset_at: Option<i64>,
+    limit_window_seconds: Option<i64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -330,6 +334,10 @@ fn parse_codex_usage(body: Value) -> Result<RunnerUsageSnapshot, UsageError> {
             window.and_then(|w| w.reset_at).map(|seconds| seconds * 1000),
         )
     };
+    let label = |window: Option<&CodexWindow>| {
+        let hours = window?.limit_window_seconds.filter(|seconds| *seconds >= 3600)? / 3600;
+        Some(if hours < 24 { format!("{hours}h") } else { format!("{}d", hours / 24) })
+    };
     let limits = parsed.rate_limit.as_ref();
     let (five_hour, five_hour_reset) = window(limits.and_then(|l| l.primary_window.as_ref()));
     let (seven_day, seven_day_reset) = window(limits.and_then(|l| l.secondary_window.as_ref()));
@@ -339,6 +347,8 @@ fn parse_codex_usage(body: Value) -> Result<RunnerUsageSnapshot, UsageError> {
         plan: parsed.plan_type,
         five_hour_used_percent: five_hour,
         five_hour_resets_at_ms: five_hour_reset,
+        five_hour_label: label(limits.and_then(|l| l.primary_window.as_ref())),
+        seven_day_label: label(limits.and_then(|l| l.secondary_window.as_ref())),
         seven_day_used_percent: seven_day,
         seven_day_resets_at_ms: seven_day_reset,
         credits_balance: credits.and_then(|c| c.balance.as_ref()).map(|balance| {
@@ -349,7 +359,11 @@ fn parse_codex_usage(body: Value) -> Result<RunnerUsageSnapshot, UsageError> {
         credits_unlimited: credits.and_then(|c| c.unlimited).unwrap_or(false),
         ..Default::default()
     };
-    if five_hour.is_none() && seven_day.is_none() && snapshot.credits_balance.is_none() {
+    if five_hour.is_none()
+        && seven_day.is_none()
+        && snapshot.credits_balance.is_none()
+        && !snapshot.credits_unlimited
+    {
         return Err(UsageError::new("responseUnreadable"));
     }
     Ok(snapshot)
@@ -533,6 +547,13 @@ mod tests {
             assert_eq!(parse_claude_usage(&body).unwrap_err().code, "responseUnreadable");
         }
         assert_eq!(parse_codex_usage(json!({})).unwrap_err().code, "responseUnreadable");
+
+        let other = parse_codex_usage(json!({
+            "rate_limit": { "primary_window": { "used_percent": 5, "limit_window_seconds": 2_592_000 } },
+        }));
+        assert_eq!(other.unwrap().five_hour_label.as_deref(), Some("30d"));
+        let unlimited = json!({ "credits": { "unlimited": true, "balance": null } });
+        assert!(parse_codex_usage(unlimited).unwrap().credits_unlimited);
     }
 
     #[test]

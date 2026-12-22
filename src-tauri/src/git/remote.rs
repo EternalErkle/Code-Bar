@@ -108,7 +108,12 @@ fn pull(repo: &Repo, exec: Exec) -> GitResult<()> {
     if !has_preference {
         args.push("--no-rebase");
     }
-    let output = repo.git_with(exec).run(&args)?;
+    // Only the download can be cancelled. The pull then has little left to fetch.
+    let fetched = repo.git_with(exec.clone()).run(&["fetch", "--progress"])?;
+    if !fetched.success {
+        return Err(GitError::with("remoteFailed", fetched.combined()));
+    }
+    let output = repo.git_with(exec.uninterrupted()).run(&args)?;
     finish_integration(repo, output)
 }
 

@@ -4,6 +4,7 @@ import { flushUiState } from "../store/persistStorage";
 import { useProjectStore } from "../store/projectStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import type { RunnerType } from "../store/settingsStore";
+import { showSessionSurface } from "./workbenchCommands";
 
 /// `code` is translated under `projects.errors`, `detail` names the file or the OS error.
 export interface ProjectError {
@@ -71,6 +72,8 @@ export async function restartAndResume(sessionId: string): Promise<void> {
   await flushUiState();
   await invoke("stop_pty_session", { sessionId });
   useSessionStore.getState().requestRestart(sessionId);
+  // A hidden terminal does not launch.
+  showSessionSurface(sessionId);
 }
 
 export function recordClosedSession(session: ClaudeSession, repoPath: string): Promise<void> {

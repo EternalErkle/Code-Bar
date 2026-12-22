@@ -233,7 +233,10 @@ fn check_knowledge_source(source: &Path) -> Result<String> {
 /// Copy through a temporary name, so a failed copy never leaves half a file.
 fn copy_into(source: &Path, target: &Path) -> Result<()> {
     let partial = target.with_file_name(format!(".copy-{}.tmp", std::process::id()));
-    let copied = fs::copy(source, &partial).and_then(|_| fs::rename(&partial, target));
+    let copied = fs::read(source)
+        // Written anew instead of copied, so a read-only source stays removable here.
+        .and_then(|bytes| fs::write(&partial, bytes))
+        .and_then(|_| fs::rename(&partial, target));
     if copied.is_err() {
         let _ = fs::remove_file(&partial);
     }
@@ -1003,7 +1006,8 @@ pub struct ClaudeMemory {
 
 /// Claude names the folder after the root of the git repository, or the folder itself.
 fn claude_memory_dir(claude_dir: &Path, repo: &str) -> Option<PathBuf> {
-    let folder = PathBuf::from(expand_path(repo));
+    // Collecting the components drops a trailing separator, which would end up in the name.
+    let folder: PathBuf = Path::new(&expand_path(repo)).components().collect();
     let encoded = claude_project_dir_name(git_root(&folder));
     fs::read_dir(claude_dir.join("projects"))
         .ok()?
@@ -1088,7 +1092,11 @@ fn copy_memory<'a>(root: &Path, claude_dir: &Path, repos: impl Iterator<Item = &
             index = index.replace(&format!("]({old})"), &format!("]({new})"));
         }
         let target_index = target_dir.join(MEMORY_INDEX);
-        let existing = read_text(&target_index)?;
+        let existing = if target_index.is_file() {
+            String::from_utf8_lossy(&read(&target_index)?).into_owned()
+        } else {
+            String::new()
+        };
         if index.trim().is_empty() || existing.contains(index.trim()) {
             continue;
         }

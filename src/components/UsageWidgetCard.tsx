@@ -9,8 +9,10 @@ interface RunnerUsageSnapshot {
   plan: string | null;
   five_hour_used_percent: number | null;
   five_hour_resets_at_ms: number | null;
+  five_hour_label: string | null;
   seven_day_used_percent: number | null;
   seven_day_resets_at_ms: number | null;
+  seven_day_label: string | null;
   model_limits: { model: string; used_percent: number; resets_at_ms: number | null }[];
   credits_balance: string | null;
   credits_unlimited: boolean;
@@ -26,8 +28,10 @@ function emptySnapshot(runnerType: string, errorDetail: string): RunnerUsageSnap
     plan: null,
     five_hour_used_percent: null,
     five_hour_resets_at_ms: null,
+    five_hour_label: null,
     seven_day_used_percent: null,
     seven_day_resets_at_ms: null,
+    seven_day_label: null,
     model_limits: [],
     credits_balance: null,
     credits_unlimited: false,
@@ -183,7 +187,7 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
 
         {snapshot?.five_hour_used_percent !== null && snapshot?.five_hour_used_percent !== undefined && (
           <FlatProgress
-            label="5h"
+            label={snapshot.five_hour_label ?? "5h"}
             usedPercent={snapshot.five_hour_used_percent}
             reset={formatReset(snapshot.five_hour_resets_at_ms, locale)}
           />
@@ -191,7 +195,7 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
 
         {snapshot?.seven_day_used_percent !== null && snapshot?.seven_day_used_percent !== undefined && (
           <FlatProgress
-            label="7d"
+            label={snapshot.seven_day_label ?? "7d"}
             usedPercent={snapshot.seven_day_used_percent}
             reset={formatReset(snapshot.seven_day_resets_at_ms, locale)}
           />
@@ -206,10 +210,9 @@ export function UsageWidgetCard({ active = true }: { active?: boolean } = {}) {
           />
         ))}
 
-        {snapshot?.credits_balance && (
+        {snapshot && (snapshot.credits_balance || snapshot.credits_unlimited) && (
           <div style={{ fontSize: 11, color: "var(--ci-text-dim)", padding: "0 2px" }}>
-            {t("usage.credits", { value: snapshot.credits_balance })}
-            {snapshot.credits_unlimited ? ` · ${t("usage.creditsUnlimited")}` : ""}
+            {t("usage.credits", { value: snapshot.credits_unlimited ? t("usage.creditsUnlimited") : snapshot.credits_balance })}
           </div>
         )}
 

@@ -186,7 +186,7 @@ fn merge_into_base(repo: &Repo, base: &str, exec: Exec) -> GitResult<()> {
 
     let source = if branch.is_empty() { head.as_str() } else { branch.as_str() };
     let result = target_repo
-        .git_with(exec)
+        .git_with(exec.uninterrupted())
         .run(&["merge", "--no-ff", "--no-edit", source]);
     let failure = match result {
         Ok(output) if output.success => return Ok(()),
@@ -242,7 +242,7 @@ fn update_from_base(repo: &Repo, base: &str, exec: Exec) -> GitResult<()> {
     if is_ancestor(repo, base, "HEAD")? {
         return Err(GitError::new("nothingToMerge"));
     }
-    let output = repo.git_with(exec).run(&["merge", "--no-edit", base])?;
+    let output = repo.git_with(exec.uninterrupted()).run(&["merge", "--no-edit", base])?;
     finish_integration(repo, output)
 }
 

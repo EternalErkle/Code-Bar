@@ -155,12 +155,12 @@ export function useSessionRunnerController({
     updateSession(sessionId, { status: "idle" });
   }, [launch, queuePrompt, sessionId, updateSession]);
 
-  // 没送达的指令退回输入框，不会发给已经退出的进程
+  // 没送达的指令，或对话还没建立 CLI 就退出的指令，留给「重新启动」和「新任务」
   const handlePtyExit = useCallback(() => {
-    const unsent = queuedPromptRef.current;
-    if (unsent) setDraft(unsent);
+    const started = !!findSession(sessionId)?.providerSessionId;
+    failedPromptRef.current = queuedPromptRef.current ?? (started ? null : launch?.prompt ?? null);
     queuePrompt(null);
-  }, [queuePrompt]);
+  }, [launch, queuePrompt, sessionId]);
 
   const handleLaunchFailed = useCallback(() => {
     failedPromptRef.current = launch?.prompt ?? null;
@@ -207,6 +207,7 @@ export function useSessionRunnerController({
     // 卸载终端会停掉它的进程；绑定属于旧运行器，不能带过去
     setLaunch(null);
     setComposing(false);
+    if (failedPromptRef.current) setDraft(failedPromptRef.current);
     queuePrompt(null);
     updateSession(sessionId, { providerSessionId: undefined });
     switchRunnerForSession(sessionId, type);

@@ -754,7 +754,14 @@ fn config_issues(source: HookSource, path: &Path) -> Vec<IntegrationIssue> {
             Err(err) => return unreadable(err),
         };
         match notify_owner(&config) {
-            NotifyOwner::CodeBar => {}
+            // The command holds the path of Node, which can change while the app runs.
+            NotifyOwner::CodeBar => {
+                let outdated = codex_notify_command()
+                    .is_ok_and(|command| install_notify(&mut config.clone(), &command));
+                if outdated {
+                    issues.push(issue("hooksMissing", None));
+                }
+            }
             NotifyOwner::User => issues.push(issue("codexNotifyConflict", None)),
             NotifyOwner::Nobody => issues.push(issue("hooksMissing", None)),
         }

@@ -33,7 +33,7 @@ export function QuitDialog() {
     const unlisten = listen<number>("quit-requested", ({ payload: request }) => {
       void invoke("acknowledge_quit", { request });
       const found = getQuitBlockers();
-      if (found.activeSessions === 0 && found.dirtyEditors === 0) {
+      if (found.activeSessions === 0 && found.dirtyEditors === 0 && found.openTerminals === 0) {
         quit();
         return;
       }
@@ -67,6 +67,9 @@ export function QuitDialog() {
         )}
         {blockers.dirtyEditors > 0 && (
           <li>{t("quit.dirtyEditors", { files: blockers.dirtyEditors })}</li>
+        )}
+        {blockers.openTerminals > 0 && (
+          <li>{t("quit.openTerminals", { terminals: blockers.openTerminals })}</li>
         )}
       </ul>
       <div className="ci-dialog-actions">

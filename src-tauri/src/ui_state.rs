@@ -381,8 +381,9 @@ fn ui_state_file(app: &tauri::AppHandle, key: &str) -> Result<PathBuf, String> {
 
 fn read_ui_state(app: &tauri::AppHandle, key: &str) -> Result<Option<String>, String> {
     let path = ui_state_file(app, key)?;
-    match fs::read_to_string(&path) {
-        Ok(content) => Ok(Some(content)),
+    match fs::read(&path) {
+        // A few damaged bytes must not make every saved session unreadable.
+        Ok(content) => Ok(Some(String::from_utf8_lossy(&content).into_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }

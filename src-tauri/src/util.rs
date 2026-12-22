@@ -81,6 +81,14 @@ pub fn codebar_tmp_dir() -> PathBuf {
 }
 
 #[cfg(unix)]
+pub fn codebar_runtime_dir() -> PathBuf {
+    let base = home_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(".codebar").join("run");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[cfg(unix)]
 pub fn hook_socket_path(file_name: &str) -> String {
     let scoped_name = if cfg!(debug_assertions) {
         if let Some(stripped) = file_name.strip_suffix(".sock") {

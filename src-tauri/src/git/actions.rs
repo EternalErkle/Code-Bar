@@ -32,6 +32,15 @@ fn discard(repo: &Repo, paths: &[String], untracked: bool) -> GitResult<()> {
         repo.git().ok_with_paths(&["restore", "--worktree"], paths)?;
         return Ok(());
     }
+    let is_dir = |path: &String| {
+        repo.root.join(path).symlink_metadata().is_ok_and(|entry| entry.is_dir())
+    };
+    // The list showed a file. Cleaning a folder of that name would delete files never shown.
+    // Repositories inside this one are listed as folders, and git leaves them alone.
+    let is_repo = |path: &String| repo.root.join(path).join(".git").exists();
+    if paths.iter().any(|path| is_dir(path) && !is_repo(path)) {
+        return Err(GitError::new("hunkChanged"));
+    }
     // `git clean` takes no path list on stdin, so keep each call well below the
     // Windows command line limit.
     let mut rest = paths;
@@ -50,6 +59,11 @@ fn discard(repo: &Repo, paths: &[String], untracked: bool) -> GitResult<()> {
         args.extend(batch.iter().map(String::as_str));
         repo.git().ok(&args)?;
         rest = tail;
+    }
+    // It does so without an error.
+    let left: Vec<&str> = paths.iter().filter(|path| is_dir(path)).map(String::as_str).collect();
+    if !left.is_empty() {
+        return Err(GitError::with("notDeleted", left.join("\n")));
     }
     Ok(())
 }
@@ -102,7 +116,7 @@ fn apply_hunk(repo: &Repo, repo_path: &str, old: Option<&str>, hunk_id: &str, ac
         .iter()
         .find(|hunk| hunk.complete && hunk.fingerprint() == hunk_id)
         .ok_or_else(|| GitError::new("hunkChanged"))?;
-    let single = single_hunk_patch(&patch, hunk, repo_path);
+    let single = single_hunk_patch(&patch, hunk, repo_path, action != "stage");
     let mut args = args.to_vec();
     args.extend(["--whitespace=nowarn", "-"]);
     repo.git().ok_with_input(&args, Some(&single))?;
@@ -344,6 +358,68 @@ pub async fn scm_stash_action(workdir: String, id: String, action: String) -> Gi
 mod tests {
     use super::super::{exec::testing::TempRepo, status::read_status};
     use super::*;
+
+    #[test]
+    fn a_hunk_goes_to_its_own_copy_of_a_repeated_block() {
+        let block = ["{", "  a", "  b", "  value", "  c", "  d", "}"];
+        let top: Vec<String> = (0..20).map(|n| format!("top{n}")).collect();
+        let mut lines: Vec<&str> = top.iter().map(String::as_str).collect();
+        for _ in 0..6 {
+            lines.extend(block);
+        }
+        let temp = TempRepo::empty();
+        temp.write("f.txt", &format!("{}\n", lines.join("\n")));
+        temp.commit_all("base");
+        let mut expected = lines.clone();
+        expected[20 + 2 * 7 + 3] = "  changed";
+        let mut edited = expected.clone();
+        // As long as two blocks, so the shifted position is another copy.
+        edited.splice(2..2, ["new"; 14]);
+        temp.write("f.txt", &format!("{}\n", edited.join("\n")));
+        let repo = temp.repo();
+
+        let stage = &hunk_ids(&repo, DiffGroup::Unstaged, "f.txt")[1];
+        apply_hunk(&repo, "f.txt", None, stage, "stage").unwrap();
+        assert_eq!(temp.git(&["show", ":f.txt"]).trim(), expected.join("\n"));
+
+        let unstage = &hunk_ids(&repo, DiffGroup::Staged, "f.txt")[0];
+        apply_hunk(&repo, "f.txt", None, unstage, "unstage").unwrap();
+        assert_eq!(temp.git(&["diff", "--cached", "--name-only"]).trim(), "");
+
+        let discard = &hunk_ids(&repo, DiffGroup::Unstaged, "f.txt")[1];
+        apply_hunk(&repo, "f.txt", None, discard, "discard").unwrap();
+        let mut kept = lines.clone();
+        kept.splice(2..2, ["new"; 14]);
+        assert_eq!(std::fs::read_to_string(temp.dir.join("f.txt")).unwrap().trim(), kept.join("\n"));
+    }
+
+    #[test]
+    fn untracked_files_survive_stash_and_pop() {
+        let temp = TempRepo::with_commit();
+        temp.write("a.txt", "edited\n");
+        temp.write("new.txt", "new\n");
+        let repo = temp.repo();
+        stash_push(&repo, "").unwrap();
+        assert!(!temp.dir.join("new.txt").exists());
+        let id = list_stashes(&repo).unwrap()[0].id.clone();
+        stash_restore(&repo, &id, "pop").unwrap();
+        assert!(temp.dir.join("new.txt").exists());
+        assert!(list_stashes(&repo).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_file_never_deletes_a_folder() {
+        let temp = TempRepo::with_commit();
+        temp.write("thing/unseen.txt", "x");
+        let repo = temp.repo();
+        let error = discard(&repo, &["thing".to_string()], true).unwrap_err();
+        assert_eq!(error.code, "hunkChanged");
+        assert!(temp.dir.join("thing/unseen.txt").exists());
+
+        temp.git(&["init", "-q", "nested"]);
+        let error = discard(&repo, &["nested".to_string()], true).unwrap_err();
+        assert_eq!((error.code, error.detail.as_str()), ("notDeleted", "nested"));
+    }
 
     fn hunk_ids(repo: &Repo, group: DiffGroup, path: &str) -> Vec<String> {
         let (bytes, _) = read_patch(repo, group, None, path, None).unwrap();

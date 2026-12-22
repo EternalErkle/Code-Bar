@@ -28,6 +28,11 @@ use crate::{state::GitWatcherMap, util::expand_path};
 const QUIET: Duration = Duration::from_millis(300);
 /// It also ends after this long, so constant writing cannot hold back updates.
 const MAX_BATCH: Duration = Duration::from_millis(1000);
+/// This many events close together may have been more than Windows could report.
+const BURST_EVENTS: usize = 50;
+/// A burst is over after this much silence, or after `MAX_UNSETTLED` at the latest.
+const SETTLE: Duration = Duration::from_secs(1);
+const MAX_UNSETTLED: Duration = Duration::from_secs(10);
 
 /// Folders that tools write to constantly. They are skipped only when git
 /// ignores them, because projects do track folders named `build` or `out`.
@@ -195,8 +200,7 @@ impl Scope {
         let ignored = self.repo.as_ref().map_or(true, |repo| {
             let dir = format!("{}/", slashes(dir));
             repo.git()
-                // check-ignore rejects the literal mode used everywhere else.
-                .run(&["--no-literal-pathspecs", "check-ignore", "--quiet", "--", &dir])
+                .run(&["check-ignore", "--quiet", "--", &dir])
                 .is_ok_and(|output| output.success)
         });
         self.ignored.insert(dir.to_path_buf(), ignored);
@@ -225,6 +229,7 @@ pub struct WatchBatch {
 
 #[derive(Default)]
 struct Collected {
+    events: usize,
     relevant: bool,
     rescan: bool,
     changes: BTreeSet<Change>,
@@ -237,6 +242,7 @@ struct Collected {
 
 impl Collected {
     fn add(&mut self, scope: &mut Scope, event: &Event) {
+        self.events += 1;
         if event.need_rescan() {
             self.relevant = true;
             self.rescan = true;
@@ -366,10 +372,35 @@ fn watch(
     }
 
     thread::spawn(move || {
-        while let Ok(first) = events.recv() {
-            let collected = collect_batch(&mut scope, &events, first);
-            if collected.relevant {
-                report(collected.into_batch(&scope.session_root));
+        // Windows drops events when many files change at once, and notify does not tell.
+        // After a burst everything is read again.
+        let mut burst = 0;
+        let mut burst_started = Instant::now();
+        loop {
+            let first = if burst == 0 {
+                burst_started = Instant::now();
+                events.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                events.recv_timeout(SETTLE)
+            };
+            let settled = match first {
+                Ok(first) => {
+                    let collected = collect_batch(&mut scope, &events, first);
+                    burst += collected.events;
+                    if collected.relevant {
+                        report(collected.into_batch(&scope.session_root));
+                    }
+                    burst_started.elapsed() >= MAX_UNSETTLED
+                }
+                Err(RecvTimeoutError::Timeout) => true,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if settled {
+                if burst >= BURST_EVENTS {
+                    let missed = Collected { rescan: true, ..Default::default() };
+                    report(missed.into_batch(&scope.session_root));
+                }
+                burst = 0;
             }
         }
     });
@@ -404,14 +435,15 @@ pub async fn start_git_watch(
 pub async fn stop_git_watch(
     watchers: tauri::State<'_, GitWatcherMap>,
     session_id: String,
-) -> GitResult<()> {
+) -> GitResult<bool> {
     let removed = watchers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&session_id);
     // Closing the handles can take a moment, so it happens outside the lock.
+    let was_watched = removed.is_some();
     drop(removed);
-    Ok(())
+    Ok(was_watched)
 }
 
 #[cfg(test)]
@@ -464,6 +496,16 @@ mod tests {
                 return batch;
             }
         }
+    }
+
+    #[test]
+    fn many_changes_end_with_a_full_rescan() {
+        let temp = TempRepo::with_commit();
+        let (_watcher, batches) = start(&temp.dir);
+        for n in 0..BURST_EVENTS {
+            temp.write(&format!("many/{n}.txt"), "x");
+        }
+        wait_for(&batches, |batch| batch.rescan && batch.paths.is_empty());
     }
 
     #[test]

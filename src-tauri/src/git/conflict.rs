@@ -150,7 +150,7 @@ fn subcommand(repo: &Repo) -> GitResult<&'static str> {
 fn continue_operation(repo: &Repo, exec: Exec) -> GitResult<()> {
     let command = subcommand(repo)?;
     super::status::require_no_conflicts(repo)?;
-    let output = repo.git_with(exec).run(&[command, "--continue"])?;
+    let output = repo.git_with(exec.uninterrupted()).run(&[command, "--continue"])?;
     finish_integration(repo, output)
 }
 

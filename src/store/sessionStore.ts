@@ -9,6 +9,14 @@ import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
 export type SessionStatus = "idle" | "running" | "waiting" | "suspended" | "done" | "error";
 
+/// 启动 CLI 时使用的权限模式。旧会话没有该字段，一律按 default 处理。
+export const PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypass"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+export function resolvePermissionMode(value: unknown): PermissionMode {
+  return PERMISSION_MODES.find((mode) => mode === value) ?? "default";
+}
+
 export interface DiffFile {
   path: string;
   type: "added" | "modified" | "deleted";
@@ -44,6 +52,7 @@ export interface ClaudeSession {
   diffFiles: DiffFile[];
   output: string[];
   runner: RunnerConfig;
+  permissionMode?: PermissionMode;
   pid?: number;
   branchName?: string;     // AI 在本 session 中使用的 git 分支名（如 ci/1a2b3c/session-3）
   baseBranch?: string;     // 任务开始时的基础分支（如 main/master）
@@ -67,8 +76,6 @@ interface SessionStore {
   removeSession: (id: string) => void;
   setActiveSession: (id: string | null) => void;
   updateSession: (id: string, patch: Partial<ClaudeSession>) => void;
-  appendOutput: (id: string, line: string) => void;
-  clearOutput: (id: string) => void;
   setDiffFiles: (id: string, files: DiffFile[]) => void;
   setExpandedSession: (id: string | null) => void;
   removeSessionsByWorkspace: (workspaceId: string) => void;
@@ -292,22 +299,6 @@ export const useSessionStore = create<SessionStore>()(
         set((state) => ({
           sessions: state.sessions.map((s) =>
             s.id === id ? { ...s, ...patch } : s
-          ),
-        })),
-
-      appendOutput: (id, line) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id
-              ? { ...s, output: [...s.output.slice(-299), line] }
-              : s
-          ),
-        })),
-
-      clearOutput: (id) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, output: [] } : s
           ),
         })),
 
@@ -555,11 +546,9 @@ export const useSessionStore = create<SessionStore>()(
           });
         }
 
-        // 有 worktreePath 的持久化 session：worktree 已在文件系统中（由启动时的清理机制保证有效性）
-        // 直接标记为 ready，不重新创建
-        const readyIds = new Set<string>(
-          state.sessions.filter((s) => s.worktreePath).map((s) => s.id)
-        );
+        // 持久化的 session 不会再创建 worktree，全部视为就绪；
+        // 只标记有 worktreePath 的会让不使用 worktree 的会话永远停在等待状态
+        const readyIds = new Set<string>(state.sessions.map((s) => s.id));
         state.worktreeReadyIds = readyIds;
 
         // 修复每个 workspace 的 session顺序：补齐遗漏、去掉无效项

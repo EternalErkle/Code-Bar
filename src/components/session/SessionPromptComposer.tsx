@@ -1,34 +1,41 @@
 import { useAppI18n } from "../../i18n";
+import type { PermissionMode } from "../../store/sessionStore";
 import { RUNNER_LABELS, type RunnerType } from "../../store/settingsStore";
+import { PermissionModePicker } from "./PermissionModeSelect";
 
 export function SessionPromptComposer({
   pendingQuery,
   setPendingQuery,
   queryInputRef,
-  querySent,
   waitingForPtyLaunch,
+  permissionMode,
+  onPermissionModeChange,
   runnerType,
   runnerBadge,
   cliAvailable,
   cliCommand,
   installCmd,
   isGlass,
-  launchDisabled,
+  onSubmit,
+  onCancel,
   handleSwitchRunner,
   handleInstall,
 }: {
   pendingQuery: string;
   setPendingQuery: (value: string) => void;
   queryInputRef: React.RefObject<HTMLTextAreaElement | null>;
-  querySent: boolean;
   waitingForPtyLaunch: boolean;
+  permissionMode: PermissionMode;
+  onPermissionModeChange: (mode: PermissionMode) => void;
   runnerType: RunnerType;
   runnerBadge: string;
   cliAvailable: boolean | null;
   cliCommand: string;
   installCmd?: string;
   isGlass: boolean;
-  launchDisabled: boolean;
+  onSubmit: () => void;
+  /// 已有终端时可以返回，不开始新任务
+  onCancel?: () => void;
   handleSwitchRunner: (type: RunnerType) => void;
   handleInstall: () => void;
 }) {
@@ -106,7 +113,7 @@ export function SessionPromptComposer({
           </div>
         )}
 
-        {!querySent && (
+        {!waitingForPtyLaunch && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
             {(Object.entries(RUNNER_LABELS) as [RunnerType, string][]).map(([type, label]) => {
               const active = runnerType === type;
@@ -114,16 +121,14 @@ export function SessionPromptComposer({
                 <button
                   key={type}
                   onClick={() => handleSwitchRunner(type)}
-                  disabled={launchDisabled}
                   style={{
                     fontSize: 10, padding: "3px 10px", borderRadius: 99,
                     background: active ? "var(--ci-accent-bg)" : actionButtonBackground,
                     border: active ? "1px solid var(--ci-accent-bdr)" : actionButtonBorder,
                     color: active ? "var(--ci-accent)" : actionButtonText,
-                    cursor: launchDisabled ? "default" : "pointer",
+                    cursor: "pointer",
                     transition: "all 0.15s",
                     fontWeight: active ? 600 : 400,
-                    opacity: launchDisabled ? 0.7 : 1,
                   }}
                 >
                   {label}
@@ -132,6 +137,12 @@ export function SessionPromptComposer({
             })}
           </div>
         )}
+
+        <PermissionModePicker
+          value={permissionMode}
+          disabled={waitingForPtyLaunch}
+          onChange={onPermissionModeChange}
+        />
 
         {cliAvailable === false && (
           <div style={{
@@ -192,6 +203,13 @@ export function SessionPromptComposer({
             dir={isRtl ? "rtl" : "ltr"}
             value={pendingQuery}
             onChange={e => setPendingQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key !== "Enter" || e.shiftKey) return;
+              // 输入法选词时的回车不提交；keyCode 229 覆盖不设置 isComposing 的情况
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
+              onSubmit();
+            }}
             placeholder={t("session.promptPlaceholder")}
             rows={3}
             readOnly={waitingForPtyLaunch}
@@ -206,6 +224,20 @@ export function SessionPromptComposer({
         <div style={{ fontSize: 10, color: overlayFooter }}>
           {t("session.inputFooter")}
         </div>
+
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            style={{
+              fontSize: 11, padding: "4px 12px", borderRadius: 99,
+              background: actionButtonBackground, border: actionButtonBorder, color: actionButtonText,
+              cursor: "pointer",
+            }}
+          >
+            {t("common.back")}
+          </button>
+        )}
       </div>
     </div>
   );

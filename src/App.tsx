@@ -71,7 +71,6 @@ export default function App() {
     sessions,
     activeSessionId,
     expandedSessionId,
-    appendOutput,
     updateSession,
     setDiffFiles,
     setActiveSession,
@@ -81,7 +80,6 @@ export default function App() {
       sessions: s.sessions,
       activeSessionId: s.activeSessionId,
       expandedSessionId: s.expandedSessionId,
-      appendOutput: s.appendOutput,
       updateSession: s.updateSession,
       setDiffFiles: s.setDiffFiles,
       setActiveSession: s.setActiveSession,
@@ -577,42 +575,6 @@ export default function App() {
     // 非 Tauri 环境（纯浏览器 dev）下 listen 会因为缺少 __TAURI_INTERNALS__ 而报错，跳过
     if (!("__TAURI_INTERNALS__" in window)) return;
 
-    // 旧接口：claude-output（claude-code CLI）
-    const u1 = listen<{ session_id: string; line: string }>(
-      "claude-output",
-      ({ payload }) => appendOutput(payload.session_id, payload.line)
-    );
-
-    // 新接口：runner-output（统一 Runner）
-    const u2 = listen<{ session_id: string; line: string }>(
-      "runner-output",
-      ({ payload }) => appendOutput(payload.session_id, payload.line)
-    );
-
-    // Runner 完成
-    const u3 = listen<{ session_id: string; error?: string }>(
-      "runner-done",
-      ({ payload }) => {
-        if (payload.error) {
-          updateSession(payload.session_id, { status: "error", currentTask: payload.error });
-        } else {
-          updateSession(payload.session_id, { status: "done", currentTask: "已完成" });
-        }
-        refreshSessionDiff(payload.session_id);
-      }
-    );
-
-    // 旧接口：claude-status
-    const u4 = listen<{ session_id: string; status: string; task: string }>(
-      "claude-status",
-      ({ payload }) => {
-        updateSession(payload.session_id, {
-          status: payload.status as Parameters<typeof updateSession>[1]["status"],
-          currentTask: payload.task,
-        });
-      }
-    );
-
     // git diff 更新
     const u5 = listen<{ session_id: string; files: DiffFile[] }>(
       "diff-update",
@@ -662,18 +624,15 @@ export default function App() {
       }
     );
 
-    // PTY 退出：将 running/waiting/suspended 状态的 session 标记为 done
-    // SessionPanel 关闭后不再常驻，此处补全全局兜底监听
+    // PTY 退出：将 session 标记为 done（保留 error）
+    // 后端保证旧进程的退出事件先于同 id 的新启动发出，因此可以立即更新状态
     const u6 = listen<{ session_id: string }>(
       "pty-exit",
       ({ payload }) => {
-        // 延迟 1.2s 与 SessionPanel 内的逻辑保持一致
-        setTimeout(() => {
-          const s = useSessionStore.getState().sessions.find((x) => x.id === payload.session_id);
-          if (s && (s.status === "running" || s.status === "waiting" || s.status === "suspended")) {
-            updateSession(payload.session_id, { status: "done" });
-          }
-        }, 1200);
+        const s = useSessionStore.getState().sessions.find((x) => x.id === payload.session_id);
+        if (s && s.status !== "done" && s.status !== "error") {
+          updateSession(payload.session_id, { status: "done" });
+        }
       }
     );
 
@@ -705,9 +664,9 @@ export default function App() {
     );
 
     return () => {
-      [u1, u2, u3, u4, u5, u5b, u5c, u5d, u6, u7].forEach((p) => p.then((f) => f()).catch(() => {}));
+      [u5, u5b, u5c, u5d, u6, u7].forEach((p) => p.then((f) => f()).catch(() => {}));
     };
-  }, [appendOutput, updateSession, setDiffFiles, setScmSnapshot, setScmStatus, setScmDiffOverride, refreshSessionDiff]);
+  }, [updateSession, setDiffFiles, setScmSnapshot, setScmStatus, setScmDiffOverride, refreshSessionDiff]);
 
   // ── 会话切换时主动拉一次 Diff（覆盖非 running / 外部改动场景）──
   useEffect(() => {

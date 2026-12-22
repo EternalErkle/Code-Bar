@@ -171,8 +171,6 @@ function SessionDetailBody({
         background: isSwappedIntoCard ? "#0a0a0c" : "transparent",
       }}>
         <SessionDetail
-          mode="embedded"
-          showPanelHeader={false}
           emptyState={emptyState}
           openSessionId={openSessionId}
         />

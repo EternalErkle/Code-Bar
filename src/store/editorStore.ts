@@ -1,6 +1,15 @@
 import { create } from "zustand";
+import { type ScmEntryGroup } from "./scmStore";
 
 export type EditorViewMode = "code" | "diff";
+
+/// 差异标签页自带来源。它决定显示哪一份 diff，以及允许哪些 hunk 操作。
+export interface EditorTabScm {
+  group: ScmEntryGroup;
+  oldPath?: string | null;
+  /// 仅用于 group 为 "commit" 时的提交 id
+  revision?: string | null;
+}
 
 export interface EditorTab {
   id: string;
@@ -10,6 +19,7 @@ export interface EditorTab {
   preview: boolean;
   pinned: boolean;
   viewMode: EditorViewMode;
+  scm?: EditorTabScm;
 }
 
 export interface EditorGroup {
@@ -27,7 +37,7 @@ interface EditorStore {
 
   ensureSessionGroup: (sessionId: string) => string;
   openFile: (sessionId: string, path: string, preview?: boolean) => string;
-  openDiff: (sessionId: string, path: string) => string;
+  openDiff: (sessionId: string, path: string, scm: EditorTabScm) => string;
   closeTab: (tabId: string) => void;
   setActiveGroup: (sessionId: string, groupId: string) => void;
   setActiveTab: (groupId: string, tabId: string | null) => void;
@@ -40,6 +50,10 @@ interface EditorStore {
 
 function buildTabId(sessionId: string, path: string, viewMode: EditorViewMode) {
   return `${viewMode}:${sessionId}:${path}`;
+}
+
+export function buildDiffTabId(sessionId: string, path: string, scm: EditorTabScm) {
+  return `diff:${sessionId}:${scm.group}:${scm.revision ?? ""}:${path}`;
 }
 
 function buildGroupId(sessionId: string) {
@@ -231,8 +245,8 @@ export const useEditorStore = create<EditorStore>()((set, get) => ({
     return tabId;
   },
 
-  openDiff: (sessionId, path) => {
-    const tabId = buildTabId(sessionId, path, "diff");
+  openDiff: (sessionId, path, scm) => {
+    const tabId = buildDiffTabId(sessionId, path, scm);
     const state = get();
     const tabsById = { ...state.tabsById };
     const groupsById = { ...state.groupsById };
@@ -255,18 +269,22 @@ export const useEditorStore = create<EditorStore>()((set, get) => ({
 
     const targetGroup = groupsById[activeGroupId];
     if (!targetGroup) return tabId;
+    // 逐个浏览改动时复用同一个预览差异标签；不动代码标签，它们可能带有草稿。
+    const previewTabId = targetGroup.tabIds.find((id) => tabsById[id]?.preview && tabsById[id]?.viewMode === "diff");
+    if (previewTabId) delete tabsById[previewTabId];
     tabsById[tabId] = {
       id: tabId,
       sessionId,
       path,
       title: titleFromPath(path),
-      preview: false,
-      pinned: true,
+      preview: true,
+      pinned: false,
       viewMode: "diff",
+      scm,
     };
     groupsById[activeGroupId] = {
       ...targetGroup,
-      tabIds: [...targetGroup.tabIds, tabId],
+      tabIds: [...targetGroup.tabIds.filter((id) => id !== previewTabId), tabId],
       activeTabId: tabId,
     };
     activeGroupIdBySessionId[sessionId] = activeGroupId;

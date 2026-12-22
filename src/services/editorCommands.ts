@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEditorBufferStore } from "../store/editorBufferStore";
-import { useEditorStore } from "../store/editorStore";
+import { type EditorTabScm, useEditorStore } from "../store/editorStore";
 import { type ExplorerEntry, useExplorerStore } from "../store/explorerStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
 
@@ -67,6 +67,8 @@ export function selectExplorerPath(sessionId: string, path: string, reveal: Expl
 }
 
 export function revealExplorerPath(sessionId: string, path: string, reveal: ExplorerSelectMode = true, source: ExplorerSelectSource = "explorer") {
+  // 位于会话目录之外的仓库文件，不在文件树里
+  if (path.startsWith("../")) return;
   selectExplorerPath(sessionId, path, reveal, source);
 }
 
@@ -92,11 +94,11 @@ export function openFile(sessionId: string, path: string, preview = true, reveal
   return tabId;
 }
 
-export function openDiff(sessionId: string, path: string, reveal: ExplorerSelectMode = true, source: ExplorerSelectSource = "explorer") {
+export function openDiff(sessionId: string, path: string, scm: EditorTabScm, reveal: ExplorerSelectMode = true, source: ExplorerSelectSource = "explorer") {
   if (source === "explorer") {
     suppressNextEditorReveal(sessionId);
   }
-  const tabId = useEditorStore.getState().openDiff(sessionId, path);
+  const tabId = useEditorStore.getState().openDiff(sessionId, path, scm);
   revealExplorerPath(sessionId, path, reveal, source);
   useWorkbenchStore.getState().showScm(sessionId);
   return tabId;

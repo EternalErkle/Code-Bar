@@ -74,11 +74,7 @@ export function EditorHost({
   const activeTab = resolvedActiveTabId ? tabsById[resolvedActiveTabId] ?? null : null;
   const activeBuffer: EditorBufferState | null = resolvedActiveTabId ? (buffersByTabId[resolvedActiveTabId] ?? null) : null;
   const scmFiles = useScmStore((s) => session ? (s.snapshotBySessionId[session.id]?.files ?? session.diffFiles) : EMPTY_DIFF_FILES);
-  const selectedScmEntry = useScmStore((s) => session ? (s.selectedEntryBySessionId[session.id] ?? null) : null);
-  const diffOverride = useScmStore((s) => session ? (s.diffOverrideBySessionId[session.id] ?? null) : null);
-  const activeFile = diffOverride?.path === activeTab?.path
-    ? diffOverride
-    : scmFiles.find((file) => file.path === activeTab?.path) ?? null;
+  const activeFile = scmFiles.find((file) => file.path === activeTab?.path) ?? null;
   const isFocusedGroup = session ? activeGroupIdBySessionId[session.id] === groupId : false;
 
   useEffect(() => {
@@ -118,10 +114,11 @@ export function EditorHost({
   }
 
   if (activeTab.viewMode === "diff") {
-    if (selectedScmEntry?.group === "conflicts") {
-      return <ConflictDetailSurface sessionId={session.id} path={activeTab.path} />;
+    const scm = activeTab.scm ?? { group: "unstaged" as const };
+    if (scm.group === "conflicts") {
+      return <ConflictDetailSurface key={activeTab.id} session={session} path={activeTab.path} />;
     }
-    return <DiffEditorSurface sessionId={session.id} file={activeFile} selectedEntry={selectedScmEntry} />;
+    return <DiffEditorSurface key={activeTab.id} session={session} path={activeTab.path} scm={scm} />;
   }
 
   if (activeFile?.type === "deleted") {

@@ -1,114 +1,91 @@
-import { GitMerge, Check } from "lucide-react";
+import { useEffect, useState } from "react";
+import { GitMerge } from "lucide-react";
 import { useAppI18n } from "../../i18n";
-import { resolveConflict } from "../../services/scmCommands";
-import { useScmStore } from "../../store/scmStore";
+import { isOutsideSession, loadScmConflict, openScmFileInEditor, resolveScmConflict, toScmError } from "../../services/scmCommands";
+import { type ScmConflictPayload, type ScmError, useScmStore } from "../../store/scmStore";
+import { type ClaudeSession } from "../../store/sessionStore";
+import { ConfirmButton, ErrorNotice } from "../scm/ScmUi";
 import { CodeEditorSurface } from "./CodeEditorSurfaceLazy";
-import { WorkbenchTooltip } from "../ui/WorkbenchTooltip";
 
-export function ConflictDetailSurface({
-  sessionId,
-  path,
-}: {
-  sessionId: string;
-  path: string;
-}) {
+export function ConflictDetailSurface({ session, path }: { session: ClaudeSession; path: string }) {
   const { t } = useAppI18n();
-  const payload = useScmStore((s) => s.conflictBySessionId[sessionId] ?? null);
-  const busy = useScmStore((s) => s.actionPendingBySessionId[sessionId] ?? false);
-  const actionError = useScmStore((s) => s.actionErrorBySessionId[sessionId] ?? null);
+  const [payload, setPayload] = useState<ScmConflictPayload | null>(null);
+  const [error, setError] = useState<ScmError | null>(null);
+  const busy = useScmStore((s) => !!s.operationBySessionId[session.id]);
+  const actionError = useScmStore((s) => s.errorBySessionId[session.id] ?? null);
+  const revision = useScmStore((s) => s.revisionBySessionId[session.id] ?? 0);
+  // 变基时 git 的 ours 指新的基底，theirs 才是用户自己的提交
+  const swapped = useScmStore((s) => s.repositoryBySessionId[session.id]?.pendingOperation === "rebase");
 
-  if (!payload || payload.path !== path) {
-    return (
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", flex: 1, color: "var(--ci-text-dim)", fontSize: 12 }}>
-        {t("diff.loadingConflictDetail")}
-      </div>
-    );
+  useEffect(() => {
+    let cancelled = false;
+    loadScmConflict(session, path)
+      .then((next) => {
+        if (cancelled) return;
+        setPayload((current) => (current && JSON.stringify(current) === JSON.stringify(next) ? current : next));
+        setError(null);
+      })
+      .catch((raw) => !cancelled && setError(toScmError(raw)));
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id, session.workdir, path, revision]);
+
+  if (!payload) {
+    return <div className="scm">{error ? <div className="scm-block"><ErrorNotice error={error} /></div> : <div className="scm-empty">{t("common.loading")}</div>}</div>;
   }
 
+  const labels = {
+    base: t("diff.versionBase"),
+    ours: swapped ? t("diff.versionRebaseOnto") : t("diff.versionOurs"),
+    theirs: swapped ? t("diff.versionRebaseCommit") : t("diff.versionTheirs"),
+    working: t("diff.versionWorking"),
+  };
+  const isMissing = (label: "base" | "ours" | "theirs") => payload.versions.find((version) => version.label === label)?.missing !== false;
+  if (isMissing("base") && isMissing("ours") && isMissing("theirs")) {
+    return <div className="scm"><div className="scm-empty">{t("diff.conflictResolved", { path })}</div></div>;
+  }
+  const accept = (side: "ours" | "theirs") => (
+    <ConfirmButton
+      label={isMissing(side) ? t("diff.acceptDeletion", { version: labels[side] }) : t("diff.acceptVersion", { version: labels[side] })}
+      confirmLabel={t("diff.acceptConfirm")}
+      disabled={busy}
+      onConfirm={() => void resolveScmConflict(session.id, path, side)}
+    />
+  );
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div style={{
-        padding: "8px 12px",
-        borderBottom: "1px solid var(--ci-toolbar-border)",
-        background: "transparent",
-        display: "flex",
-        alignItems: "center",
-        gap: 10,
-      }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--ci-text-dim)", fontSize: 11 }}>
-          <GitMerge size={12} strokeWidth={1.8} />
-          {t("diff.conflictHeader")}
+    <div className="scm">
+      <div className="scm-block">
+        <div className="scm-line">
+          <GitMerge size={12} style={{ flexShrink: 0 }} />
+          <span className="scm-grow" dir="ltr" title={path}>{path}</span>
         </div>
-        <div style={{ minWidth: 0, flex: 1, fontSize: 11, color: "var(--ci-text)", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {path}
+        <div className="scm-line" style={{ flexWrap: "wrap" }}>
+          {accept("ours")}
+          {accept("theirs")}
+          {!isOutsideSession(path) && (
+            <button type="button" className="scm-button" onClick={() => openScmFileInEditor(session.id, path)}>{t("diff.editByHand")}</button>
+          )}
+          <button type="button" className="scm-button" disabled={busy} onClick={() => void resolveScmConflict(session.id, path, "working")}>{t("diff.markResolved")}</button>
+          {actionError?.code === "conflictMarkers" && (
+            <ConfirmButton label={t("diff.markResolvedAnyway")} confirmLabel={t("diff.markersConfirm")} disabled={busy} onConfirm={() => void resolveScmConflict(session.id, path, "working", true)} />
+          )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-          <WorkbenchTooltip label={t("diff.acceptOurs")}>
-            <button
-              onClick={() => void resolveConflict(sessionId, path, "ours")}
-              disabled={busy}
-              style={{
-                background: "none",
-                border: "none",
-                color: busy ? "var(--ci-text-dim)" : "var(--ci-accent)",
-                width: 22,
-                height: 22,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: busy ? "default" : "pointer",
-                padding: 0,
-              }}
-            >
-              <Check size={13} strokeWidth={2} />
-            </button>
-          </WorkbenchTooltip>
-          <WorkbenchTooltip label={t("diff.acceptTheirs")}>
-            <button
-              onClick={() => void resolveConflict(sessionId, path, "theirs")}
-              disabled={busy}
-              style={{
-                background: "none",
-                border: "none",
-                color: busy ? "var(--ci-text-dim)" : "var(--ci-text-muted)",
-                width: 22,
-                height: 22,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: busy ? "default" : "pointer",
-                padding: 0,
-              }}
-            >
-              <GitMerge size={13} strokeWidth={1.8} />
-            </button>
-          </WorkbenchTooltip>
-        </div>
+        {error && <ErrorNotice error={error} />}
+        {actionError && <ErrorNotice error={actionError} />}
       </div>
 
-      {actionError && (
-        <div style={{ padding: "6px 12px", borderBottom: "1px solid var(--ci-toolbar-border)", fontSize: 11, color: "var(--ci-deleted-text)", lineHeight: 1.6 }}>
-          {actionError}
-        </div>
-      )}
-
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 0 }}>
+      <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "1fr 1fr", gridAutoRows: "minmax(160px, 1fr)", overflow: "auto", gap: 1, background: "var(--ci-toolbar-border)" }}>
         {payload.versions.map((version) => (
-          <div key={version.label} style={{ minHeight: 0, display: "flex", flexDirection: "column", borderRight: version.label === "ours" || version.label === "working" ? "none" : "1px solid var(--ci-toolbar-border)", borderBottom: version.label === "base" || version.label === "ours" ? "1px solid var(--ci-toolbar-border)" : "none" }}>
-            <div style={{ padding: "6px 10px", borderBottom: "1px solid var(--ci-toolbar-border)", background: "transparent", fontSize: 10, color: "var(--ci-text-dim)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
-              {version.label}
-            </div>
-            {version.missing ? (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "center", flex: 1, padding: 24, color: "var(--ci-text-dim)", fontSize: 12 }}>
-                {t("diff.versionMissing")}
-              </div>
-            ) : version.isBinary ? (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "center", flex: 1, padding: 24, color: "var(--ci-text-dim)", fontSize: 12 }}>
-                {t("diff.binaryPreviewUnsupported")}
-              </div>
-            ) : (
-              <CodeEditorSurface path={`${path}:${version.label}`} value={version.content} onChange={() => {}} readOnly />
-            )}
+          <div key={version.label} style={{ minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", background: "var(--ci-code-bg)" }}>
+            <div className="scm-dim" style={{ padding: "5px 10px", borderBottom: "1px solid var(--ci-toolbar-border)" }}>{labels[version.label]}</div>
+            {version.missing
+              ? <div className="scm-empty">{t("diff.versionMissing")}</div>
+              : version.isBinary
+              ? <div className="scm-empty">{t("diff.binaryPreviewUnsupported")}</div>
+              : <CodeEditorSurface path={`${path}:${version.label}`} value={version.content} onChange={() => {}} readOnly />}
           </div>
         ))}
       </div>

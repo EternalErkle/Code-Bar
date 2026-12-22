@@ -1613,7 +1613,7 @@ pub fn start_hook_socket_servers(app: tauri::AppHandle) {
 /// 发送系统通知（支持点击回调，委托给 notification 模块）
 ///
 /// macOS 下使用 mac-notification-sys 实现常驻通知 + 点击回调；
-/// 点击后统一走 focus_popup(session_id) 链路。
+/// 点击后统一走 window::show_session(session_id) 链路。
 #[tauri::command]
 pub fn send_notification(
     app: tauri::AppHandle,

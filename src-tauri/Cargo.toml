@@ -28,6 +28,12 @@ portable-pty = "0.8"
 base64 = "0.22"
 tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 tauri-plugin-notification = "2.3.3"
+# Capped to the lines that still build on tauri 2.10; newer ones pull in a runtime upgrade.
+tauri-plugin-window-state = "~2.4.1"
+tauri-plugin-autostart = "~2.5.1"
+tauri-plugin-dialog = "~2.7.3"
+# Not used directly: the dialog plugin needs it, and 2.6+ requires a newer tauri.
+tauri-plugin-fs = "~2.5.2"
 toml = "0.9.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 regex = "1"
@@ -40,10 +46,13 @@ cocoa = "0.26"
 mac-notification-sys = "0.6"
 
 [target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7.2"
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # 发布构建优化：LTO + 单 codegen unit 让编译器做跨 crate 内联，strip 去掉符号表。

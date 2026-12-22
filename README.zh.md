@@ -145,7 +145,7 @@ Code Bar 当前只支持这两个 runner：
 ## 支持平台
 
 - **macOS**：标准应用激活、菜单栏集成、原生通知，以及基于 Unix socket 的 hooks 流程
-- **Windows**：托盘式行为、Codex 集成的 PowerShell / notify 兼容，以及 `.cmd` / `.bat` PTY 处理
+- **Windows**：常规任务栏窗口（可选托盘常驻）、Codex 集成的 PowerShell / notify 兼容，以及 `.cmd` / `.bat` PTY 处理
 
 ## 从源码构建
 

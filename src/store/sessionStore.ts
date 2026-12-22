@@ -46,7 +46,6 @@ export interface ClaudeSession {
   currentTask: string;
   createdAt: number;
   diffFiles: DiffFile[];
-  output: string[];
   runner: RunnerConfig;
   pid?: number;
   branchName?: string;     // AI 在本 session 中使用的 git 分支名（如 ci/1a2b3c/session-3）
@@ -70,8 +69,6 @@ interface SessionStore {
   activeSessionId: string | null;
   expandedSessionId: string | null;
   sessionOrderByWorkspace: Record<string, string[]>;
-  splitDetailItemId: string;
-  splitCardItemIdsBySlot: Record<string, string>;
 
   // 工作目录已就绪的 session。worktree 在加入列表之前就已创建完成，
   // 所以列表里的每个 session 都在其中。不持久化。
@@ -83,15 +80,11 @@ interface SessionStore {
   removeSession: (id: string) => void;
   setActiveSession: (id: string | null) => void;
   updateSession: (id: string, patch: Partial<ClaudeSession>) => void;
-  appendOutput: (id: string, line: string) => void;
-  clearOutput: (id: string) => void;
-  setDiffFiles: (id: string, files: DiffFile[]) => void;
   setExpandedSession: (id: string | null) => void;
   setMissingFolderIds: (ids: string[]) => void;
   mergeRecoveredSessions: (sessions: ClaudeSession[]) => void;
   reorderWorkspaceSessions: (workspaceId: string, orderedSessionIds: string[]) => void;
   reorderWorkspaceSessionsByVisibleMove: (workspaceId: string, activeId: string, overId: string) => void;
-  swapSplitDetailWithCard: (slotId: string) => void;
 }
 
 // ── 工厂函数 ─────────────────────────────────────────────────
@@ -234,7 +227,6 @@ function makeSession(
     currentTask: "",
     createdAt: Date.now(),
     diffFiles: [],
-    output: [],
     ...overrides,
     // 显式传入 name 即视为用户自定义，之后自动命名不再覆盖
     nameIsCustom: overrides.nameIsCustom ?? overrides.name !== undefined,
@@ -251,8 +243,6 @@ export const useSessionStore = create<SessionStore>()(
       activeSessionId: null,
       expandedSessionId: null,
       sessionOrderByWorkspace: {},
-      splitDetailItemId: "session-detail",
-      splitCardItemIdsBySlot: {},
       worktreeReadyIds: new Set<string>(),
       missingFolderIds: [],
 
@@ -293,21 +283,12 @@ export const useSessionStore = create<SessionStore>()(
               ids.filter((sid) => sid !== id),
             ])
           );
-          const removedItemId = `session-${id}`;
-          const splitDetailItemId = state.splitDetailItemId === removedItemId
-            ? "session-detail"
-            : state.splitDetailItemId;
-          const splitCardItemIdsBySlot = Object.fromEntries(
-            Object.entries(state.splitCardItemIdsBySlot).filter(([, itemId]) => itemId !== removedItemId)
-          );
           return {
             sessions,
             activeSessionId,
             expandedSessionId,
             worktreeReadyIds,
             sessionOrderByWorkspace,
-            splitDetailItemId,
-            splitCardItemIdsBySlot,
           };
         });
       },
@@ -322,29 +303,6 @@ export const useSessionStore = create<SessionStore>()(
         set((state) => ({
           sessions: state.sessions.map((s) =>
             s.id === id ? { ...s, ...patch } : s
-          ),
-        })),
-
-      appendOutput: (id, line) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id
-              ? { ...s, output: [...s.output.slice(-299), line] }
-              : s
-          ),
-        })),
-
-      clearOutput: (id) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, output: [] } : s
-          ),
-        })),
-
-      setDiffFiles: (id, files) =>
-        set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, diffFiles: files } : s
           ),
         })),
 
@@ -376,7 +334,6 @@ export const useSessionStore = create<SessionStore>()(
               repoPath: recovered.repoPath ?? undefined,
               runner: hydrateRunnerConfig(recovered.runner),
               diffFiles: [...recovered.diffFiles],
-              output: [...recovered.output],
             });
             firstRecoveredSessionId ??= hydratedRecovered.id;
 
@@ -401,7 +358,6 @@ export const useSessionStore = create<SessionStore>()(
                 ...hydratedRecovered,
                 runner: hydrateRunnerConfig(hydratedRecovered.runner),
                 diffFiles: [...hydratedRecovered.diffFiles],
-                output: [...hydratedRecovered.output],
               };
               merged = true;
             } else {
@@ -500,20 +456,6 @@ export const useSessionStore = create<SessionStore>()(
             },
           };
         }),
-
-      swapSplitDetailWithCard: (slotId) =>
-        set((state) => {
-          const cardItemId = state.splitCardItemIdsBySlot[slotId] ?? slotId;
-          const detailItemId = state.splitDetailItemId;
-          if (cardItemId === detailItemId) return {};
-          return {
-            splitDetailItemId: cardItemId,
-            splitCardItemIdsBySlot: {
-              ...state.splitCardItemIdsBySlot,
-              [slotId]: detailItemId,
-            },
-          };
-        }),
     }),
     {
       name: "code-bar-sessions",
@@ -526,8 +468,6 @@ export const useSessionStore = create<SessionStore>()(
           status: (s.status === "running" || s.status === "waiting") ? "idle" : s.status,
           // diffFiles 不持久化（避免大 diff payload 写入 localStorage / WAL）
           diffFiles: [],
-          // output 不持久化（节省空间，PTY 重启后输出会重新产生）
-          output: [],
           pid: undefined,
         })),
         activeSessionId: state.activeSessionId,

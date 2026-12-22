@@ -44,7 +44,7 @@
   --ci-added-text: #4cd964;
   --ci-deleted-bg: rgba(255,69,58,0.10);
   --ci-deleted-text: #ff6b6b;
-  --ci-scrollbar: rgba(255,255,255,0.15);
+  --ci-scrollbar: rgba(255,255,255,0.28);
   --ci-btn-ghost-bg: rgba(255,255,255,0.07);
   --ci-btn-ghost-hover: rgba(255,255,255,0.14);
   --ci-close-bg: rgba(255,255,255,0.08);
@@ -130,7 +130,7 @@
   --ci-added-text: #1a7f37;
   --ci-deleted-bg: rgba(255,59,48,0.08);
   --ci-deleted-text: #c0392b;
-  --ci-scrollbar: rgba(29,53,87,0.08);
+  --ci-scrollbar: rgba(29,53,87,0.28);
   --ci-btn-ghost-bg: rgba(255,255,255,0.05);
   --ci-btn-ghost-hover: rgba(255,255,255,0.09);
   --ci-close-bg: rgba(255,255,255,0.07);
@@ -215,7 +215,7 @@
   --ci-added-text: #1a7f37;
   --ci-deleted-bg: rgba(255,59,48,0.08);
   --ci-deleted-text: #c0392b;
-  --ci-scrollbar: rgba(0,0,0,0.12);
+  --ci-scrollbar: rgba(0,0,0,0.28);
   --ci-btn-ghost-bg: rgba(0,0,0,0.04);
   --ci-btn-ghost-hover: rgba(0,0,0,0.08);
   --ci-close-bg: rgba(0,0,0,0.05);
@@ -442,11 +442,39 @@ select {
   scrollbar-color: rgba(16, 38, 61, 0.14) transparent;
 }
 
-/* 全局隐藏 WebKit 滚动条（保留滚动功能，只隐藏视觉滚动条轨道） */
 ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ci-scrollbar);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ci-text-dim);
+}
+
+/* xterm draws its own scrollbar. */
+.xterm .xterm-viewport::-webkit-scrollbar {
   display: none;
-  width: 0;
-  height: 0;
+}
+
+:where(button, a, input, textarea, select, [role="separator"], [tabindex]):focus-visible {
+  outline: 2px solid var(--ci-accent);
+  outline-offset: -2px;
+}
+
+/* The radio itself is visually hidden, so its card shows the focus ring. */
+.ci-choice input:focus-visible + * {
+  outline: 2px solid var(--ci-accent);
+  outline-offset: 2px;
 }
 
 ::selection {

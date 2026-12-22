@@ -11,7 +11,7 @@ pub enum AppLocale {
 
 impl Default for AppLocale {
     fn default() -> Self {
-        Self::ZhCn
+        Self::EnUs
     }
 }
 
@@ -25,10 +25,11 @@ impl AppLocale {
     }
 
     pub fn parse(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "en" | "en-us" => Self::EnUs,
-            "ar" | "ar-sa" | "ar-eg" => Self::Ar,
-            _ => Self::ZhCn,
+        let value = value.trim().to_ascii_lowercase();
+        match value.split(['-', '_']).next() {
+            Some("zh") => Self::ZhCn,
+            Some("ar") => Self::Ar,
+            _ => Self::default(),
         }
     }
 }

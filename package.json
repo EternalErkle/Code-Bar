@@ -3,12 +3,15 @@
   "private": true,
   "version": "0.1.7",
   "type": "module",
+  "packageManager": "pnpm@12.4.1",
   "scripts": {
     "dev": "vite",
     "dev:worktree": "node scripts/tauri-dev-worktree.mjs dev",
     "tauri:dev:worktree": "node scripts/tauri-dev-worktree.mjs dev",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "tauri": "node scripts/tauri-dev-worktree.mjs"
   },
   "dependencies": {
@@ -45,6 +48,7 @@
     "@vitejs/plugin-react": "^4.6.0",
     "tailwindcss": "^4.2.2",
     "typescript": "~5.8.3",
-    "vite": "^7.0.4"
+    "vite": "^7.0.4",
+    "vitest": "^5.1.2"
   }
 }

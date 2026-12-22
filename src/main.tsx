@@ -2,24 +2,39 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./index.css";
+import { RecoveryScreen, RootErrorBoundary } from "./components/RootErrorBoundary";
 import { ensureI18n } from "./i18n/config";
 import { resolveEffectiveLocale } from "./i18n/locale";
-import { useSettingsStore } from "./store/settingsStore";
 import { bootstrapPersistState } from "./store/persistStorage";
 import { IS_MACOS } from "./services/platform";
+import { useSessionStore } from "./store/sessionStore";
+import { useSettingsStore } from "./store/settingsStore";
+import { useWorkspaceStore } from "./store/workspaceStore";
 
 document.documentElement.dataset.platform = IS_MACOS ? "macos" : "other";
 
+const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
+
 async function main() {
   await bootstrapPersistState();
+  // The stores hydrated from localStorage when they were imported, before the merge with
+  // the file mirror. Without this the merged state is ignored and then overwritten.
+  await useSettingsStore.persist.rehydrate();
+  await useWorkspaceStore.persist.rehydrate();
+  await useSessionStore.persist.rehydrate();
   const locale = resolveEffectiveLocale(useSettingsStore.getState().settings.locale);
   await ensureI18n(locale);
 
-  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+  root.render(
     <React.StrictMode>
-      <App />
+      <RootErrorBoundary>
+        <App />
+      </RootErrorBoundary>
     </React.StrictMode>
   );
 }
 
-void main();
+main().catch((error: unknown) => {
+  console.error(error);
+  root.render(<RecoveryScreen error={error} />);
+});

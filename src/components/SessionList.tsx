@@ -9,6 +9,7 @@ import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
 import { refreshMissingFolders } from "../services/sessionLifecycle";
 import { ClaudeSession, SessionStatus, orderWorkspaceSessions, useSessionStore } from "../store/sessionStore";
 import { useWorkspaceStore, getWorkspaceColor } from "../store/workspaceStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import { useShallow } from "zustand/react/shallow";
 import { useSettingsStore, RUNNER_LABELS, isGlassTheme } from "../store/settingsStore";
 import { showExplorer, showSessionSurface } from "../services/workbenchCommands";

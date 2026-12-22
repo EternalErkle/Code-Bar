@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppI18n } from "../i18n";
 import { NewSessionForm } from "../components/NewSessionForm";
-import { SplitDetailHost } from "../components/SplitSwapLayout";
+import { SplitDetailHost } from "../components/SessionDetailDock";
 import { ExploreEditor } from "../components/ExploreMode";
 import { showSessionSurface, showExplorer, showScm } from "../services/workbenchCommands";
 import { useWorkspaceStore } from "../store/workspaceStore";

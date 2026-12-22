@@ -17,10 +17,6 @@ interface Props {
   initialPrompt?: string | null;
   supportsPromptArg?: boolean;
   onReady?: () => void; // PTY 进程启动成功后回调（用于透传初始 query）
-  onWaiting?: () => void; // CLI 完成任务、等待下一条 query 时回调
-  onRunning?: () => void; // CLI 开始处理 query 时回调
-  onError?: (error: string) => void; // API 错误中断回调
-  onNotification?: (title: string, message: string, notification_type: string) => void; // CLI hook 通知回调
   // 额外注入的环境变量，透传给 start_pty_session（如 CODE_BAR_* context 信息）
   env?: [string, string][];
   // 仅 CLI 主终端在 Windows 下启用 Ctrl+C / Ctrl+V 文本复制粘贴
@@ -166,10 +162,6 @@ export function PtyTerminal({
   initialPrompt,
   supportsPromptArg = false,
   onReady,
-  onWaiting,
-  onRunning,
-  onError,
-  onNotification,
   env,
   enableWindowsCtrlCv = false,
 }: Props) {
@@ -345,16 +337,6 @@ export function PtyTerminal({
     }
   }, [ptyFontSize, theme]);
 
-  // 用 ref 保存最新回调，避免闭包过时（不加入依赖数组）
-  const onWaitingRef = useRef(onWaiting);
-  onWaitingRef.current = onWaiting;
-  const onRunningRef = useRef(onRunning);
-  onRunningRef.current = onRunning;
-  const onErrorRef = useRef(onError);
-  onErrorRef.current = onError;
-  const onNotificationRef = useRef(onNotification);
-  onNotificationRef.current = onNotification;
-
   // ── 监听 PTY 数据事件 ─────────────────────────────────────
   useEffect(() => {
     const u1 = listen<{ session_id: string; data: string }>(
@@ -394,49 +376,9 @@ export function PtyTerminal({
       }
     );
 
-    // CLI 完成任务，等待下一条 query（检测到 "? for shortcuts"）
-    const u3 = listen<{ session_id: string }>(
-      "pty-waiting",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onWaitingRef.current?.();
-      }
-    );
-
-    // CLI 开始处理 query（检测到 "esc to interrupt"）
-    const u4 = listen<{ session_id: string }>(
-      "pty-running",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onRunningRef.current?.();
-      }
-    );
-
-    // API 错误中断（如 Claude StopFailure hook）
-    const u5 = listen<{ session_id: string; error: string }>(
-      "pty-error",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onErrorRef.current?.(payload.error);
-      }
-    );
-
-    // CLI hook: Notification（当前主要来自 Claude，需要用户确认/输入）
-    const u6 = listen<{ session_id: string; title: string; message: string; notification_type: string }>(
-      "pty-notification",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        onNotificationRef.current?.(payload.title, payload.message, payload.notification_type);
-      }
-    );
-
     return () => {
       u1.then((f) => f()).catch(() => {});
       u2.then((f) => f()).catch(() => {});
-      u3.then((f) => f()).catch(() => {});
-      u4.then((f) => f()).catch(() => {});
-      u5.then((f) => f()).catch(() => {});
-      u6.then((f) => f()).catch(() => {});
     };
   }, [sessionId]);
 

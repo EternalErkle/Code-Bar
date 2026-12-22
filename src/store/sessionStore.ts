@@ -9,6 +9,9 @@ import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
 export type SessionStatus = "idle" | "running" | "waiting" | "suspended" | "done" | "error";
 
+/// 等待的原因：CLI 需要用户批准或回答，或者当前回合已结束
+export type WaitingReason = "permission" | "done";
+
 export interface DiffFile {
   path: string;
   type: "added" | "modified" | "deleted";
@@ -39,6 +42,7 @@ export interface ClaudeSession {
   workspaceId: string;   // 归属的 Workspace ID
   workdir: string;       // 冗余存储，方便直接传给 PTY
   status: SessionStatus;
+  waitingReason?: WaitingReason; // 仅在 status 为 waiting 时有意义，不持久化
   currentTask: string;
   createdAt: number;
   diffFiles: DiffFile[];
@@ -291,7 +295,10 @@ export const useSessionStore = create<SessionStore>()(
       updateSession: (id, patch) =>
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, ...patch } : s
+            s.id === id
+              // 状态变化时旧的等待原因随之失效
+              ? { ...s, ...(patch.status ? { waitingReason: undefined } : {}), ...patch }
+              : s
           ),
         })),
 
@@ -529,6 +536,7 @@ export const useSessionStore = create<SessionStore>()(
           ...s,
           // running/waiting 状态在重启后 PTY 已不存在，重置为 idle
           status: (s.status === "running" || s.status === "waiting") ? "idle" : s.status,
+          waitingReason: undefined,
           // diffFiles 不持久化（避免大 diff payload 写入 localStorage / WAL）
           diffFiles: [],
           // output 不持久化（节省空间，PTY 重启后输出会重新产生）

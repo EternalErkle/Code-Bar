@@ -23,9 +23,6 @@ interface SessionRunnerSurfaceProps {
   launchPrompt: string | null;
   supportsPromptLaunch: boolean;
   handlePtyReady: () => void;
-  handlePtyWaiting: () => void;
-  handlePtyRunning: () => void;
-  handlePtyError: (error: string) => void;
   contextEnv: [string, string][];
   InstallTerminal: (props: InstallTerminalProps) => React.ReactNode;
 }
@@ -46,9 +43,6 @@ export function SessionRunnerSurface({
   launchPrompt,
   supportsPromptLaunch,
   handlePtyReady,
-  handlePtyWaiting,
-  handlePtyRunning,
-  handlePtyError,
   contextEnv,
   InstallTerminal,
 }: SessionRunnerSurfaceProps) {
@@ -116,9 +110,6 @@ export function SessionRunnerSurface({
           initialPrompt={launchPrompt}
           supportsPromptArg={supportsPromptLaunch}
           onReady={handlePtyReady}
-          onWaiting={handlePtyWaiting}
-          onRunning={handlePtyRunning}
-          onError={handlePtyError}
           env={contextEnv}
           enableWindowsCtrlCv
         />

@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useAppI18n } from "../i18n";
 import { useSessionStore } from "../store/sessionStore";
 import { useSettingsStore, type RunnerType } from "../store/settingsStore";
 import {
@@ -21,7 +20,6 @@ export function useSessionRunnerController({
   sessionId: string;
   isOpen: boolean;
 }) {
-  const { t } = useAppI18n();
   const isWindows = navigator.userAgent.toLowerCase().includes("windows");
   const session = useSessionStore((s) => s.sessions.find((x) => x.id === sessionId));
   const worktreeReady = useSessionStore((s) => s.worktreeReadyIds.has(sessionId));
@@ -122,27 +120,11 @@ export function useSessionRunnerController({
     flushPendingQuery(200);
   }, [clearPendingQueryTimer, flushPendingQuery, isWindows]);
 
-  const handlePtyWaiting = useCallback(() => {
-    const sid = sessionIdRef.current;
-    const s = useSessionStore.getState().sessions.find((x) => x.id === sid);
-    flushPendingQuery(isWindows ? 120 : 0);
-    if (s?.status === "waiting") return;
-    updateSession(sid, { status: "waiting" });
-    const taskName = s?.currentTask?.slice(0, 40) || t("session.genericTask");
-    invoke("send_notification", {
-      title: t("notifications.codeBarTitle"),
-      body: t("session.waitingNextStepNotification", { task: taskName }),
-      sessionId: sid,
-    }).catch(() => {});
-  }, [flushPendingQuery, isWindows, updateSession]);
-
-  const handlePtyRunning = useCallback(() => {
-    updateSession(sessionIdRef.current, { status: "running" });
-  }, [updateSession]);
-
-  const handlePtyError = useCallback((error: string) => {
-    updateSession(sessionIdRef.current, { status: "error", currentTask: error });
-  }, [updateSession]);
+  // CLI 回到输入框时发送排队的 query；权限提示期间不能往终端里输入。
+  const readyForQuery = session?.status === "waiting" && session.waitingReason !== "permission";
+  useEffect(() => {
+    if (readyForQuery) flushPendingQuery(isWindows ? 120 : 0);
+  }, [readyForQuery, flushPendingQuery, isWindows]);
 
   const cliCommand = getRunnerCliCommand(runner);
 
@@ -314,9 +296,6 @@ export function useSessionRunnerController({
     cliAvailable,
     recheckCli,
     handlePtyReady,
-    handlePtyWaiting,
-    handlePtyRunning,
-    handlePtyError,
     handleSubmitQuery,
     handleInstall,
     handleSwitchRunner,

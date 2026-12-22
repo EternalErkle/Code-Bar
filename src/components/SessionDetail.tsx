@@ -186,9 +186,6 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
     cliAvailable,
     recheckCli,
     handlePtyReady,
-    handlePtyWaiting,
-    handlePtyRunning,
-    handlePtyError,
     handleInstall,
     handleSwitchRunner,
     supportsPromptLaunch,
@@ -388,9 +385,6 @@ function SessionPanel({ sessionId, isOpen, onClose, presentation, showHeader }: 
           launchPrompt={launchPrompt}
           supportsPromptLaunch={supportsPromptLaunch}
           handlePtyReady={handlePtyReady}
-          handlePtyWaiting={handlePtyWaiting}
-          handlePtyRunning={handlePtyRunning}
-          handlePtyError={handlePtyError}
           contextEnv={contextEnv}
           InstallTerminal={InstallTerminal}
         />

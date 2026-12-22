@@ -114,6 +114,14 @@ const messages = {
         preview: "预览",
         previewText: "$ claude --resume\n> Fix Windows resume after restart\n✓ Waiting for your next instruction",
       },
+      window: {
+        title: "窗口",
+        keepInTray: "关闭窗口后保留在托盘",
+        keepInTrayDescription: "关闭窗口时会话继续运行。使用托盘菜单中的“退出”结束应用。",
+        startWithSystem: "开机时启动",
+        startWithSystemDescription: "登录后以最小化方式打开 Code Bar。",
+        startWithSystemFailed: "无法更改开机启动设置：{{error}}",
+      },
     },
     titleBar: {
       settings: "设置",
@@ -121,7 +129,8 @@ const messages = {
     trafficLights: {
       close: "关闭",
       minimize: "最小化",
-      maximize: "全屏 / 还原",
+      maximize: "最大化",
+      restore: "还原",
     },
     status: {
       idle: "空闲",
@@ -131,7 +140,13 @@ const messages = {
       done: "完成",
       error: "出错",
       noActiveSession: "无活跃会话",
-      escToClose: "Esc 关闭",
+    },
+    quit: {
+      title: "退出 Code Bar？",
+      activeSessions: "{{sessions}} 个会话正在运行或等待，退出后将结束。",
+      dirtyEditors: "{{files}} 个文件有未保存的更改，将会丢失。",
+      confirm: "退出",
+      quitting: "正在退出…",
     },
     workbench: {
       sessions: "会话",
@@ -479,6 +494,14 @@ const messages = {
         preview: "Preview",
         previewText: "$ claude --resume\n> Fix Windows resume after restart\n✓ Waiting for your next instruction",
       },
+      window: {
+        title: "Window",
+        keepInTray: "Keep running in tray when closed",
+        keepInTrayDescription: "Closing the window leaves sessions running. Use Quit in the tray menu to end the app.",
+        startWithSystem: "Start with the computer",
+        startWithSystemDescription: "Opens Code Bar minimized after you sign in.",
+        startWithSystemFailed: "Could not change the startup setting: {{error}}",
+      },
     },
     titleBar: {
       settings: "Settings",
@@ -486,7 +509,8 @@ const messages = {
     trafficLights: {
       close: "Close",
       minimize: "Minimize",
-      maximize: "Toggle fullscreen",
+      maximize: "Maximize",
+      restore: "Restore",
     },
     status: {
       idle: "Idle",
@@ -496,7 +520,13 @@ const messages = {
       done: "Done",
       error: "Error",
       noActiveSession: "No active session",
-      escToClose: "Esc close",
+    },
+    quit: {
+      title: "Quit Code Bar?",
+      activeSessions: "Sessions running or waiting: {{sessions}}. Quitting ends them.",
+      dirtyEditors: "Files with unsaved changes: {{files}}. The changes will be lost.",
+      confirm: "Quit",
+      quitting: "Quitting…",
     },
     workbench: {
       sessions: "Sessions",
@@ -844,6 +874,14 @@ const messages = {
         preview: "معاينة",
         previewText: "$ claude --resume\n> إصلاح استئناف Windows بعد إعادة التشغيل\n✓ بانتظار التعليمات التالية",
       },
+      window: {
+        title: "النافذة",
+        keepInTray: "المتابعة في شريط النظام عند الإغلاق",
+        keepInTrayDescription: "تستمر الجلسات في العمل بعد إغلاق النافذة. استخدم الإنهاء من قائمة شريط النظام لإغلاق التطبيق.",
+        startWithSystem: "التشغيل مع بدء الجهاز",
+        startWithSystemDescription: "يفتح Code Bar مصغّرًا بعد تسجيل الدخول.",
+        startWithSystemFailed: "تعذّر تغيير إعداد بدء التشغيل: {{error}}",
+      },
     },
     titleBar: {
       settings: "الإعدادات",
@@ -851,7 +889,8 @@ const messages = {
     trafficLights: {
       close: "إغلاق",
       minimize: "تصغير",
-      maximize: "تبديل ملء الشاشة",
+      maximize: "تكبير",
+      restore: "استعادة",
     },
     status: {
       idle: "خامل",
@@ -861,7 +900,13 @@ const messages = {
       done: "مكتمل",
       error: "خطأ",
       noActiveSession: "لا توجد جلسة نشطة",
-      escToClose: "Esc للإغلاق",
+    },
+    quit: {
+      title: "إنهاء Code Bar؟",
+      activeSessions: "جلسات قيد التشغيل أو الانتظار: {{sessions}}. سيؤدي الإنهاء إلى إيقافها.",
+      dirtyEditors: "ملفات بها تغييرات غير محفوظة: {{files}}. ستضيع هذه التغييرات.",
+      confirm: "إنهاء",
+      quitting: "جارٍ الإنهاء…",
     },
     workbench: {
       sessions: "الجلسات",

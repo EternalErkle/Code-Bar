@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { consumeSuppressedEditorReveal, filterVisibleExplorerDirectories, reloadExplorerDirectories, reloadVisibleDirectories, revealExplorerPath } from "./services/editorCommands";
 import { setLiquidGlassEffect, GlassMaterialVariant } from "tauri-plugin-liquid-glass-api";
 import { motion } from "framer-motion";
@@ -9,6 +8,10 @@ import { WorkspaceStack } from "./components/WorkspaceStack";
 import { SessionList } from "./components/SessionList";
 import { SplitWidgetPanel } from "./components/SplitWidgetPanel";
 import { SplitSwapProvider } from "./components/SplitSwapLayout";
+import { TitleBar } from "./components/TitleBar";
+import { StatusBar } from "./components/StatusBar";
+import { QuitDialog } from "./components/QuitDialog";
+import { useWindowIntegration } from "./hooks/useWindowIntegration";
 import { WorkbenchSidebar } from "./workbench/WorkbenchSidebar";
 import { WorkbenchCenter } from "./workbench/WorkbenchCenter";
 // 设置面板按需加载：它只在用户打开设置时才需要，
@@ -64,6 +67,7 @@ interface WorkspaceSessionBootstrap {
 
 export default function App() {
   const { t } = useAppI18n();
+  useWindowIntegration();
   // 只订阅用到的字段。App 是整棵树的根，整店订阅意味着
   // sessionOrderByWorkspace、splitCardItemIdsBySlot 之类的变化
   // 也会让整个界面重渲染。
@@ -395,117 +399,51 @@ export default function App() {
     watchedWorkdirBySessionRef.current = {};
   }, []);
 
-  // ── Esc 关闭 ──────────────────────────────────────────────
-  // Esc 在输入框 / 编辑器 / 终端内属于“取消当前操作”，不应顺带隐藏整个窗口。
+  // ── Esc ───────────────────────────────────────────────────
+  // Esc 在输入框 / 编辑器 / 终端内属于“取消当前操作”，不应顺带离开当前视图。
   const escapeShouldStayInPlace = (target: EventTarget | null) => {
     if (!(target instanceof Element)) return false;
     return Boolean(
       target.closest(
-        "input, textarea, select, [contenteditable='true'], .ci-pty-terminal, .xterm, .monaco-editor, [data-esc-local='true']"
+        "input, textarea, select, [contenteditable='true'], .ci-pty-terminal, .xterm, .cm-editor, [data-esc-local='true']"
       )
     );
   };
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // A modal dialog closes itself on Esc.
+      if (document.querySelector("dialog[open]")) return;
       if (settingsOpen) {
         closeSettings();
         return;
       }
-      if (sidebarSection !== "sessions") {
-        useWorkbenchStore.getState().resetWorkbenchMode();
-        return;
-      }
       if (escapeShouldStayInPlace(e.target)) return;
-      invoke("close_popup").catch(() => {});
+      if (sidebarSection !== "sessions") useWorkbenchStore.getState().resetWorkbenchMode();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [settingsOpen, closeSettings, sidebarSection]);
 
-  // ── 浮窗位置 / 大小记忆：用户拖动/调整后防抖 500ms 写盘 ──
-  // 注意：只在基础状态（非展开）下保存，展开状态是临时的，不应覆盖记忆。
-  // expandedSessionId 不为 null 表示终端面板已展开。
-  const boundsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const suppressBoundsPersistenceRef = useRef(false);
-
+  // ── 点击通知或托盘中的会话时，展开对应 session ──
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
-
-    const win = getCurrentWindow();
-
-    // onMoved payload = PhysicalPosition { x, y }（物理像素）
-    // onResized payload = PhysicalSize { width, height }（物理像素）
-    // 直接从 payload 读取，无需额外异步调用。
-    const debouncedSave = (physX: number, physY: number, physW: number, physH: number) => {
-      // 仅 overlay 展开状态下跳过，避免把临时放大的尺寸写盘
-      if (suppressBoundsPersistenceRef.current) return;
-      if (boundsTimerRef.current) clearTimeout(boundsTimerRef.current);
-      boundsTimerRef.current = setTimeout(async () => {
-        try {
-          const scaleFactor = await win.scaleFactor();
-          await invoke("save_popup_bounds", {
-            x: physX / scaleFactor,
-            y: physY / scaleFactor,
-            width: physW / scaleFactor,
-            height: physH / scaleFactor,
-          });
-        } catch {
-          // 静默失败
-        }
-      }, 500);
-    };
-
-    // onMoved：payload 只有位置，宽高需读当前值
-    const unlistenMoved = win.onMoved(async ({ payload: pos }) => {
-      if (suppressBoundsPersistenceRef.current) return;
-      try {
-        const size = await win.innerSize();
-        debouncedSave(pos.x, pos.y, size.width, size.height);
-      } catch { /* 静默 */ }
-    });
-
-    // onResized：payload 只有尺寸，位置需读当前值
-    const unlistenResized = win.onResized(async ({ payload: size }) => {
-      if (suppressBoundsPersistenceRef.current) return;
-      try {
-        const pos = await win.outerPosition();
-        debouncedSave(pos.x, pos.y, size.width, size.height);
-      } catch { /* 静默 */ }
-    });
-
-    return () => {
-      if (boundsTimerRef.current) clearTimeout(boundsTimerRef.current);
-      unlistenMoved.then((f) => f()).catch(() => {});
-      unlistenResized.then((f) => f()).catch(() => {});
-    };
-  }, []);
-
-  // ── 弹窗重新显示时（托盘点击），保持当前界面状态（PTY 或菜单）──
-  // 不再强制收起 PTY，让用户留在上次的位置
-
-  // ── 通知点击唤起弹窗时，展开最近活跃的 session ──
-  useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    const unlisten = listen<{ session_id?: string | null }>("popup-focused", ({ payload }) => {
-      const sid = payload?.session_id?.trim();
-      const { activeSessionId: aid, sessions: ss } = useSessionStore.getState();
-      const target =
-        sid && ss.some((s) => s.id === sid)
-          ? sid
-          : (aid ?? ss[ss.length - 1]?.id ?? null);
-      if (target) {
-        requestAnimationFrame(() => {
-          setActiveSession(target);
-          setExpandedSession(target);
-          focusSession(target);
-          refreshSessionDiff(target);
-        });
-      }
+    const unlisten = listen<{ session_id: string }>("session-focus-requested", ({ payload }) => {
+      const target = useSessionStore.getState().sessions.find((s) => s.id === payload.session_id);
+      if (!target) return;
+      closeSettings();
+      // The session view only shows sessions of the active workspace.
+      if (target.workspaceId) useWorkspaceStore.getState().setActiveWorkspace(target.workspaceId);
+      requestAnimationFrame(() => {
+        setActiveSession(target.id);
+        setExpandedSession(target.id);
+        useWorkbenchStore.getState().showSessionSurface(target.id);
+        refreshSessionDiff(target.id);
+      });
     });
     return () => { unlisten.then((f) => f()).catch(() => {}); };
-  }, [setExpandedSession, refreshSessionDiff]);
+  }, [closeSettings, setActiveSession, setExpandedSession, refreshSessionDiff]);
 
   // ── 启动时批量信任所有已有 workspace 目录（写入 claude settings）──
   useEffect(() => {
@@ -917,7 +855,9 @@ export default function App() {
             isolation: "isolate",
           }}
         >
+          <TitleBar />
           <div style={{
+            position: "relative",
             display: "flex",
             flex: 1,
             minHeight: 0,
@@ -1088,10 +1028,12 @@ export default function App() {
                   )}
                 </div>
               </SplitSwapProvider>
+              <StatusBar session={workbenchSession ?? undefined} />
             </div>
           </div>
         </motion.div>
       </div>
+      <QuitDialog />
     </>
   );
 }

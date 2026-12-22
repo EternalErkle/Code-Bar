@@ -469,7 +469,7 @@ export function PtyTerminal({
     const launchToken = launchTokenRef.current + 1;
     launchTokenRef.current = launchToken;
 
-    // 延迟 250ms：等 resize_popup_full 动画完成，容器达到目标尺寸
+    // 延迟 250ms：等容器布局稳定到目标尺寸
     const timer = setTimeout(() => {
       if (launchTokenRef.current !== launchToken) return;
       const fit = fitRef.current;

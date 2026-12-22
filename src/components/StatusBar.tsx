@@ -28,12 +28,14 @@ export function StatusBar({ session }: { session?: ClaudeSession }) {
   return (
     <div
       style={{
-        padding: "10px 18px 12px",
+        padding: "5px 14px",
+        minHeight: 26,
+        flexShrink: 0,
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
         gap: 12,
-        borderTop: isGlass || !session ? "none" : "1px solid var(--ci-toolbar-border)",
+        borderTop: isGlass ? "none" : "1px solid var(--ci-toolbar-border)",
         background: isGlass ? "var(--ci-status-bg)" : "transparent",
         textShadow,
       }}
@@ -72,19 +74,6 @@ export function StatusBar({ session }: { session?: ClaudeSession }) {
           <span style={{ fontSize: 10, color: "var(--ci-text-dim)" }}>{t("status.noActiveSession")}</span>
         )}
       </div>
-      <span
-        style={{
-          fontSize: 10,
-          color: "var(--ci-text-dim)",
-          flexShrink: 0,
-          fontWeight: 400,
-          opacity: 0.7,
-          letterSpacing: "0.04em",
-          textTransform: "uppercase",
-        }}
-      >
-        {t("status.escToClose")}
-      </span>
     </div>
   );
 }

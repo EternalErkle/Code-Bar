@@ -1,8 +1,5 @@
 import { useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppI18n } from "../i18n";
-
-const isWindows = navigator.userAgent.toLowerCase().includes("windows");
 
 // macOS 原生交通灯 hover 图标 SVG
 // 关闭：× 交叉线
@@ -30,25 +27,20 @@ const IconMaximize = () => (
 );
 
 interface TrafficLightsProps {
-  /** 关闭按钮的行为，默认隐藏窗口 */
-  onClose?: () => void;
+  onClose: () => void;
+  onMinimize: () => void;
+  onMaximize: () => void;
   /** 按钮尺寸，默认 13 */
   size?: number;
   /** 按钮间距，默认 7 */
   gap?: number;
 }
 
-export function TrafficLights({ onClose, size = 13, gap = 7 }: TrafficLightsProps) {
+export function TrafficLights({ onClose, onMinimize, onMaximize, size = 13, gap = 7 }: TrafficLightsProps) {
   const { t } = useAppI18n();
   const [hoverClose, setHoverClose] = useState(false);
   const [hoverMin,   setHoverMin]   = useState(false);
   const [hoverMax,   setHoverMax]   = useState(false);
-
-  const handleDismiss = onClose ?? (() => getCurrentWindow().hide().catch(() => {}));
-  const handleMinimize = () =>
-    (isWindows ? handleDismiss() : getCurrentWindow().minimize().catch(() => {}));
-  const handleMaximize = () => getCurrentWindow().toggleMaximize().catch(() => {});
-  const handleClose = handleDismiss;
 
   const dot = (
     color: string,
@@ -66,6 +58,7 @@ export function TrafficLights({ onClose, size = 13, gap = 7 }: TrafficLightsProp
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       title={title}
+      aria-label={title}
       style={{
         width: size, height: size,
         borderRadius: "50%",
@@ -91,21 +84,21 @@ export function TrafficLights({ onClose, size = 13, gap = 7 }: TrafficLightsProp
         "#ff5f57", "rgba(0,0,0,0.12)",
         hoverClose,
         () => setHoverClose(true), () => setHoverClose(false),
-        handleClose, t("trafficLights.close"),
+        onClose, t("trafficLights.close"),
         <IconClose />,
       )}
       {dot(
         "#febc2e", "rgba(0,0,0,0.10)",
         hoverMin,
         () => setHoverMin(true), () => setHoverMin(false),
-        handleMinimize, t("trafficLights.minimize"),
+        onMinimize, t("trafficLights.minimize"),
         <IconMinimize />,
       )}
       {dot(
         "#28c840", "rgba(0,0,0,0.10)",
         hoverMax,
         () => setHoverMax(true), () => setHoverMax(false),
-        handleMaximize, t("trafficLights.maximize"),
+        onMaximize, t("trafficLights.maximize"),
         <IconMaximize />,
       )}
     </div>

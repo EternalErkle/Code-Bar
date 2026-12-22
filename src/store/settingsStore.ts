@@ -209,6 +209,8 @@ export interface Settings {
   splitWidgetPanelWidth: number;
   splitWidgetPanelCollapsed: boolean;
   splitWidgetCanvas: SplitWidgetCanvas;
+  /** Closing the window hides it instead of quitting. Ignored on macOS, which always hides. */
+  keepRunningInTray: boolean;
 }
 
 const DEFAULT_RUNNER_PROFILE: RunnerProfile = {
@@ -270,6 +272,7 @@ const DEFAULT_SETTINGS: Settings = {
     items: createDefaultSplitWidgetItems(),
     filledSnapshot: null,
   },
+  keepRunningInTray: false,
 };
 
 interface SettingsStore {
@@ -365,6 +368,7 @@ export const useSettingsStore = create<SettingsStore>()(
             splitWidgetPanelWidth: normalizeSplitWidgetPanelWidth(persistedSettings.splitWidgetPanelWidth),
             splitWidgetPanelCollapsed: persistedSettings.splitWidgetPanelCollapsed === true,
             splitWidgetCanvas: normalizeSplitWidgetCanvas(persistedSettings.splitWidgetCanvas),
+            keepRunningInTray: persistedSettings.keepRunningInTray === true,
             runnerProfiles,
             runner: resolveRunnerConfig(
               persistedSettings.runner?.type ?? DEFAULT_SETTINGS.runner.type,

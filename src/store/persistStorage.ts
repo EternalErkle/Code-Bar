@@ -423,19 +423,22 @@ const UI_STATE_WRITE_DELAY = 400;
 const pendingUiStateWrites = new Map<string, string>();
 let uiStateFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
-function flushUiStateWrites(): void {
+function flushUiStateWrites(): Promise<void> {
   if (uiStateFlushTimer) {
     clearTimeout(uiStateFlushTimer);
     uiStateFlushTimer = null;
   }
-  if (pendingUiStateWrites.size === 0) return;
+  if (pendingUiStateWrites.size === 0) return Promise.resolve();
 
   const entries = [...pendingUiStateWrites.entries()];
   pendingUiStateWrites.clear();
-  for (const [key, value] of entries) {
-    void invokeSafe("save_ui_state", { key, value });
-  }
+  return Promise.all(
+    entries.map(([key, value]) => invokeSafe("save_ui_state", { key, value }))
+  ).then(() => undefined);
 }
+
+/// Resolves once every pending write has reached the backend.
+export const flushUiState = flushUiStateWrites;
 
 function scheduleUiStateWrite(key: string, value: string): void {
   pendingUiStateWrites.set(key, value);

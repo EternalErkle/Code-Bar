@@ -1,6 +1,6 @@
 import { motion, AnimatePresence } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
-import { memo, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -487,6 +487,12 @@ export function SessionList() {
   };
 
   const [showNewSessionForm, setShowNewSessionForm] = useState(false);
+  const newSessionRequested = useWorkbenchStore((s) => s.newSessionRequested);
+  useEffect(() => {
+    if (!newSessionRequested) return;
+    setShowNewSessionForm(true);
+    useWorkbenchStore.getState().clearNewSessionRequest();
+  }, [newSessionRequested]);
 
   const handleNewSession = async (name: string) => {
     setShowNewSessionForm(false);

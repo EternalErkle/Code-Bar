@@ -1,5 +1,6 @@
 // ── 模块声明 ──────────────────────────────────────────────────────
 mod cli_detect;
+mod config_file;
 mod git;
 mod hook_auth;
 mod hooks;
@@ -277,9 +278,6 @@ pub fn run() {
             // 通知 & Hooks
             hooks::send_notification,
             i18n::set_app_locale,
-            hooks::setup_all_hooks,
-            hooks::setup_claude_hooks,
-            hooks::setup_codex_hooks,
             hooks::set_notifications_and_hooks_enabled,
             hooks::get_notifications_and_hooks_status,
             hooks::trust_workspace,

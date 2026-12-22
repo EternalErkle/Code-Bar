@@ -85,7 +85,7 @@ pub async fn start_runner(
             // 读取 Claude settings.json 中的 env 字段并注入子进程
             let mut model_from_settings: Option<String> = None;
             if let Some(settings_path) =
-                resolve_provider_file_path("claude-code", &bin, "settings.json")
+                resolve_provider_file_path("claude-code", "settings.json")
             {
                 if let Ok(content) = std::fs::read_to_string(&settings_path) {
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {

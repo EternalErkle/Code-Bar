@@ -256,6 +256,9 @@ pub async fn start_pty_session(
     if let Some(token) = crate::hook_auth::run_token() {
         cmd.env(crate::hook_auth::HOOK_TOKEN_ENV, token);
     }
+    if let Some(address) = crate::hooks::listener_address(&runner_type) {
+        cmd.env(crate::hooks::HOOK_ADDRESS_ENV, address);
+    }
 
     let child = pair
         .slave
@@ -387,6 +390,10 @@ pub async fn start_pty_session(
             );
 
             // 检测 CLI 状态特征
+            if crate::session_lifecycle::take_permission_prompt(&sid_r) {
+                stripper.clear();
+                last_status = 0;
+            }
             stripper.feed(&batch);
             let win_str = String::from_utf8_lossy(stripper.visible());
             let new_status = if win_str.contains("? for shortcuts") {

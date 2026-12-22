@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use super::{
-    diff::{list_changes, resolve_base, FileSummary},
+    diff::{is_safe_revision, list_changes, resolve_base_from, FileSummary},
     exec::{blocking, GitError, GitResult, Repo},
 };
 
@@ -209,6 +209,8 @@ pub struct ScmRefresh {
     files: Vec<FileSummary>,
     /// Commit where the session left its base branch.
     merge_base: Option<String>,
+    /// Current tip of the base branch.
+    base_head: Option<String>,
     pending_operation: Option<&'static str>,
 }
 
@@ -223,11 +225,19 @@ pub async fn scm_refresh(workdir: String, base_branch: Option<String>) -> GitRes
                 untracked_total: 0,
                 files: Vec::new(),
                 merge_base: None,
+                base_head: None,
                 pending_operation: None,
             });
         };
         let status = read_status(&repo)?;
-        let base = resolve_base(&repo, base_branch.as_deref())?;
+        let base_branch = base_branch.as_deref().map(str::trim);
+        let base = resolve_base_from(&repo, status.branch.head.is_some(), base_branch)?;
+        let base_head = match base_branch.filter(|name| is_safe_revision(name)) {
+            Some(name) if base.merge_base.is_some() => {
+                Some(repo.git().ok(&["rev-parse", &format!("{name}^{{commit}}")])?.trimmed())
+            }
+            _ => None,
+        };
         Ok(ScmRefresh {
             repository: true,
             branch: status.branch,
@@ -235,6 +245,7 @@ pub async fn scm_refresh(workdir: String, base_branch: Option<String>) -> GitRes
             untracked_total: status.untracked_total,
             files: list_changes(&repo, &["diff"], &[&base.revision])?,
             merge_base: base.merge_base,
+            base_head,
             pending_operation: repo.pending_operation(),
         })
     })

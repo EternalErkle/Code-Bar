@@ -131,7 +131,15 @@ pub struct DiffBase {
 }
 
 pub fn resolve_base(repo: &Repo, base_branch: Option<&str>) -> GitResult<DiffBase> {
-    if !repo.has_commits()? {
+    resolve_base_from(repo, repo.has_commits()?, base_branch)
+}
+
+pub fn resolve_base_from(
+    repo: &Repo,
+    has_commits: bool,
+    base_branch: Option<&str>,
+) -> GitResult<DiffBase> {
+    if !has_commits {
         let output = repo
             .git()
             .ok_with_input(&["hash-object", "-t", "tree", "--stdin"], Some(b""))?;

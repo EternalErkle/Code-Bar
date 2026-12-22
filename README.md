@@ -10,8 +10,6 @@
   A desktop workbench for Claude Code and Codex.
   <br>
   Run multiple coding sessions across repos, isolate each one in its own git worktree, and work with terminal, editor, SCM, and diffs in one place.
-  <br><br>
-  <strong>English</strong> | <a href="./README.zh.md">简体中文</a>
 </p>
 
 <p align="center">

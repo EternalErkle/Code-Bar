@@ -152,7 +152,9 @@ function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
           <div style={{ display: "flex", gap: 7, flexWrap: "wrap" }}>
             {WORKSPACE_COLORS.map((c) => (
               <button key={c.id} onClick={() => setColor(c.id as WorkspaceColorId)}
-                title={c.label}
+                title={t(`workspace.colors.${c.id}`)}
+                aria-label={t(`workspace.colors.${c.id}`)}
+                aria-pressed={color === c.id}
                 style={{
                   width: 20, height: 20, borderRadius: "50%",
                   background: c.hex, border: "none", cursor: "pointer", padding: 0,

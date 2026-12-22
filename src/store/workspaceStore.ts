@@ -4,13 +4,13 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { mirroredPersistStorage } from "./persistStorage";
 
 export const WORKSPACE_COLORS = [
-  { id: "blue",   hex: "#3b82f6", label: "蓝" },
-  { id: "green",  hex: "#22c55e", label: "绿" },
-  { id: "purple", hex: "#a855f7", label: "紫" },
-  { id: "orange", hex: "#f97316", label: "橙" },
-  { id: "red",    hex: "#ef4444", label: "红" },
-  { id: "yellow", hex: "#eab308", label: "黄" },
-  { id: "gray",   hex: "#6b7280", label: "灰" },
+  { id: "blue",   hex: "#3b82f6" },
+  { id: "green",  hex: "#22c55e" },
+  { id: "purple", hex: "#a855f7" },
+  { id: "orange", hex: "#f97316" },
+  { id: "red",    hex: "#ef4444" },
+  { id: "yellow", hex: "#eab308" },
+  { id: "gray",   hex: "#6b7280" },
 ] as const;
 
 export type WorkspaceColorId = typeof WORKSPACE_COLORS[number]["id"];

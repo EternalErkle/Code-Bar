@@ -126,7 +126,7 @@ Code Bar 当前只支持这两个 runner：
 - 主题：light、dark、glass、system
 - 语言切换：system、English、简体中文、Arabic
 - 可配置右侧 widgets：terminal 与 usage 面板
-- 支持编辑器分组和 widgets 拖拽布局
+- 支持编辑器分组和可调整宽度的侧边面板
 
 ### Usage widgets
 

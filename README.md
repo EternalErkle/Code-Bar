@@ -123,8 +123,8 @@ Open a repo, create a session, and let Code Bar keep that task isolated in its o
 
 - Themes: light, dark, glass, and system
 - Locale switching: system, English, Simplified Chinese, Arabic
-- Configurable right-side widgets for terminal and usage panels
-- Split editor groups and draggable widget layout
+- Side panel with per-session terminals and usage
+- Split editor groups and a resizable side panel
 
 ### Usage widgets
 

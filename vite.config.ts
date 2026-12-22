@@ -25,6 +25,8 @@ export default defineConfig(async () => ({
   test: {
     // Agent worktrees live under .claude/ and carry their own copies of these tests.
     include: ["src/**/*.test.{ts,tsx}"],
+    // The first import of a store graph is slow on a cold Windows runner.
+    testTimeout: 20_000,
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`

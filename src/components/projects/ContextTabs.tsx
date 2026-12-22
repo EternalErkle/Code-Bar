@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAppI18n } from "../../i18n";
 import {
+  copyClaudeMemory,
+  findClaudeMemory,
   loadProjectContext,
   pickProjectKnowledge,
   readProjectMemory,
@@ -9,11 +11,14 @@ import {
   saveProjectInstructions,
   saveProjectMemory,
   toProjectError,
+  updateProjectSettings,
+  type ClaudeMemory,
   type ProjectError,
 } from "../../services/projectContext";
 import { useSessionStore } from "../../store/sessionStore";
 import { RUNNER_LABELS, type RunnerType } from "../../store/settingsStore";
-import { descriptionStyle } from "../settings/controls";
+import { pathBasename } from "../../store/workspaceStore";
+import { descriptionStyle, ToggleRow } from "../settings/controls";
 import { buttonStyle, FileMeta, ProjectErrorText, RemoveButton, rowStyle, TextEditor, type ProjectTabProps } from "./parts";
 
 const nameStyle = {
@@ -89,6 +94,63 @@ export function KnowledgeTab({ project, context, reload }: ProjectTabProps) {
   );
 }
 
+/// Where Claude keeps its memory. It stays where it is until the user turns this on, and what
+/// Claude already has can be copied over first.
+function MemoryLocation({ project, reload }: Pick<ProjectTabProps, "project" | "reload">) {
+  const { t } = useAppI18n();
+  const [found, setFound] = useState<ClaudeMemory[]>([]);
+  const [copied, setCopied] = useState<number | null>(null);
+  const [error, setError] = useState<ProjectError | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    findClaudeMemory(project.id)
+      .then((memory) => { if (!cancelled) setFound(memory); })
+      .catch((e) => { if (!cancelled) setError(toProjectError(e)); });
+    return () => { cancelled = true; };
+  }, [project.id]);
+
+  const copy = async () => {
+    setError(null);
+    try {
+      setCopied(await copyClaudeMemory(project.id));
+      await reload();
+    } catch (e) {
+      setError(toProjectError(e));
+    }
+  };
+
+  return (
+    <section
+      aria-label={t("projects.memory.location")}
+      style={{ padding: "2px 14px", background: "var(--ci-surface-hi)", border: "1px solid var(--ci-border)", borderRadius: 10, flexShrink: 0 }}
+    >
+      {found.length > 0 && (
+        <div style={{ ...rowStyle, alignItems: "flex-start" }}>
+          <div style={{ ...descriptionStyle, marginTop: 0, flex: 1, minWidth: 0 }}>
+            {found.map((memory) => (
+              <div key={memory.repoPath} title={memory.repoPath}>
+                {t("projects.memory.found", { files: memory.files, repo: pathBasename(memory.repoPath) })}
+              </div>
+            ))}
+            <div role="status">
+              {copied === null ? t("projects.memory.copyHint") : t("projects.memory.copied", { files: copied })}
+            </div>
+          </div>
+          <button type="button" onClick={() => { void copy(); }} style={buttonStyle}>{t("projects.memory.copy")}</button>
+        </div>
+      )}
+      {error && <ProjectErrorText error={error} />}
+      <ToggleRow
+        label={t("projects.memory.useProject")}
+        description={t("projects.memory.useProjectHint")}
+        value={project.projectMemory ?? false}
+        onChange={(projectMemory) => { void updateProjectSettings(project.id, { projectMemory }).then(reload); }}
+      />
+    </section>
+  );
+}
+
 export function MemoryTab({ project, context, reload, pendingSave }: ProjectTabProps) {
   const { t } = useAppI18n();
   const [open, setOpen] = useState<{ name: string; text: string } | null>(null);
@@ -119,6 +181,7 @@ export function MemoryTab({ project, context, reload, pendingSave }: ProjectTabP
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
       <p style={{ ...descriptionStyle, margin: 0 }}>{t("projects.memory.description")}</p>
+      <MemoryLocation project={project} reload={reload} />
       {error && <ProjectErrorText error={error} />}
       {context.memory.length === 0 ? (
         <p style={descriptionStyle}>{t("projects.memory.empty")}</p>

@@ -246,6 +246,8 @@ pub fn run() {
             projects::pick_project_knowledge,
             projects::remove_project_knowledge,
             projects::delete_project_context,
+            projects::find_claude_memory,
+            projects::copy_claude_memory,
         ]);
 
     let app = builder

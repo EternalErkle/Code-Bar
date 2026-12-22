@@ -120,10 +120,10 @@ pub async fn start_pty_session(
     session_id: String,
     workdir: String,
     command: String,
-    args: Vec<String>,
+    mut args: Vec<String>,
     cols: u16,
     rows: u16,
-    env: Option<Vec<(String, String)>>,
+    mut env: Option<Vec<(String, String)>>,
 ) -> Result<(), String> {
     use base64::Engine;
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -149,6 +149,10 @@ pub async fn start_pty_session(
                 .unwrap_or_default()
                 .to_string()
         });
+
+    // PROJECT CONTEXT HOOK: runs once `runner_type` is known and before the command line is
+    // built, because it puts its own arguments in front of `args`.
+    crate::projects::apply_to_launch(&app, &session_id, &runner_type, &mut args, &mut env);
 
     // 先停掉同 session 的旧 PTY。
     // kill 之后必须 wait 才能回收进程，但 wait 可能阻塞，

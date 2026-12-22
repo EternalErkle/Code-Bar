@@ -2,7 +2,7 @@
 //!
 //! `<app data>/projects/<project id>/`
 //! - `context/` is what agents may read and write: `instructions.md`, `knowledge/`, `memory/`,
-//!   and the generated `CLAUDE.md` and `SESSIONS.md`.
+//!   and the generated `CLAUDE.md`, `CODEX.md` and `SESSIONS.md`.
 //! - Everything beside it (history, generated settings) stays out of the agents' reach.
 
 use std::{
@@ -15,14 +15,21 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use crate::ui_state::{quarantine_file, write_atomically};
+use crate::ui_state::{claude_project_dir_name, quarantine_file, write_atomically};
+use crate::util::{expand_path, home_dir, normalize_expanded_path};
 
 const PROJECTS_DIR: &str = "projects";
 const CONTEXT_DIR: &str = "context";
 const KNOWLEDGE_DIR: &str = "knowledge";
 const MEMORY_DIR: &str = "memory";
 const INSTRUCTIONS_FILE: &str = "instructions.md";
+const CLAUDE_FILE: &str = "CLAUDE.md";
+const CODEX_FILE: &str = "CODEX.md";
+const SESSIONS_FILE: &str = "SESSIONS.md";
+const MEMORY_INDEX: &str = "MEMORY.md";
 const HISTORY_FILE: &str = "history.json";
+/// Settings passed to Claude, one file per session.
+const LAUNCH_DIR: &str = "launch";
 
 const MAX_TEXT_BYTES: u64 = 64 * 1024;
 const MAX_KNOWLEDGE_BYTES: u64 = 10 * 1024 * 1024;
@@ -62,15 +69,18 @@ fn io_error(path: &Path, cause: std::io::Error) -> ProjectError {
 
 // ── Paths ─────────────────────────────────────────────────────────
 
+fn is_identifier(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
 /// Folder of one project. The id comes from the webview, so anything that is not a plain
 /// identifier is refused.
 fn project_root(app: &tauri::AppHandle, project_id: &str) -> Result<PathBuf> {
-    let valid = !project_id.is_empty()
-        && project_id.len() <= 64
-        && project_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
-    if !valid {
+    if !is_identifier(project_id) {
         return Err(error("invalidName", project_id));
     }
     let mut dir = app
@@ -298,6 +308,520 @@ fn record_closed(root: &Path, entry: ClosedSession) -> Result<()> {
     fs::create_dir_all(root).map_err(|e| io_error(root, e))?;
     let json = serde_json::to_string(&history).map_err(|e| error("io", e.to_string()))?;
     write_atomically(&root.join(HISTORY_FILE), &json).map_err(|e| error("io", e))
+}
+
+// ── Saved project settings ────────────────────────────────────────
+
+/// The fields of a saved project that a launch depends on. The UI owns the format.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Project {
+    id: String,
+    path: String,
+    extra_repos: Vec<String>,
+    project_memory: bool,
+    #[serde(skip)]
+    sessions: Vec<SavedSession>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedSession {
+    id: String,
+    name: String,
+    workspace_id: String,
+    repo_path: Option<String>,
+    branch_name: Option<String>,
+    current_task: String,
+    runner: SavedRunner,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SavedRunner {
+    r#type: String,
+}
+
+impl Project {
+    fn from_saved(
+        workspaces: &serde_json::Value,
+        sessions: &serde_json::Value,
+        project_id: &str,
+    ) -> Result<Self> {
+        let entries = |value: &serde_json::Value, list: &str| {
+            value["state"][list].as_array().cloned().unwrap_or_default()
+        };
+        let saved = entries(workspaces, "workspaces")
+            .into_iter()
+            .find(|entry| entry["id"].as_str() == Some(project_id))
+            .ok_or_else(|| error("unknownProject", project_id))?;
+        let mut project: Project =
+            serde_json::from_value(saved).map_err(|e| error("io", e.to_string()))?;
+        project.sessions = entries(sessions, "sessions")
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<SavedSession>(entry).ok())
+            .filter(|session| session.workspace_id == project_id)
+            .collect();
+        Ok(project)
+    }
+
+    fn load(app: &tauri::AppHandle, project_id: &str) -> Result<Self> {
+        let read = |key: &str| {
+            crate::ui_state::read_saved_json(app, key)
+                .map(Option::unwrap_or_default)
+                .map_err(|e| error("io", e))
+        };
+        Self::from_saved(
+            &read("code-bar-workspaces")?,
+            &read("code-bar-sessions")?,
+            project_id,
+        )
+    }
+
+    fn repos(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.path).chain(&self.extra_repos)
+    }
+
+    /// Repositories of the project apart from the one the session works in.
+    fn other_repos(&self, session_id: &str) -> Vec<&String> {
+        let own = self
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .and_then(|session| session.repo_path.as_ref())
+            .unwrap_or(&self.path);
+        let own = normalize_expanded_path(own);
+        self.repos()
+            .filter(|repo| normalize_expanded_path(repo) != own)
+            .collect()
+    }
+}
+
+// ── Configuration of the CLIs ─────────────────────────────────────
+
+/// Where the CLIs keep the user's own configuration. Only ever read.
+struct CliConfig {
+    claude_dir: PathBuf,
+    codex_dir: PathBuf,
+}
+
+impl CliConfig {
+    fn from_env() -> Result<Self> {
+        let home = home_dir().ok_or_else(|| error("io", "home folder"))?;
+        let dir = |variable: &str, fallback: &str| {
+            std::env::var(variable)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map_or_else(|| home.join(fallback), |value| PathBuf::from(expand_path(value.trim())))
+        };
+        Ok(Self {
+            claude_dir: dir("CLAUDE_CONFIG_DIR", ".claude"),
+            codex_dir: dir("CODEX_HOME", ".codex"),
+        })
+    }
+
+    /// `config.toml` of Codex, empty when there is none. The parser's message quotes the
+    /// file, which may hold secrets, so it is not passed on.
+    fn codex_config(&self) -> Result<toml::Table> {
+        let path = self.codex_dir.join("config.toml");
+        match fs::read_to_string(&path) {
+            Ok(text) => text
+                .parse()
+                .map_err(|_| error("damagedConfig", path.to_string_lossy())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(toml::Table::new()),
+            Err(e) => Err(io_error(&path, e)),
+        }
+    }
+}
+
+// ── Generated files ───────────────────────────────────────────────
+
+fn one_line(text: &str, max_chars: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max_chars {
+        return line;
+    }
+    line.chars().take(max_chars).chain("...".chars()).collect()
+}
+
+fn session_entry(name: &str, details: &[&str], first_task: &str, last_task: &str) -> String {
+    let details: Vec<&str> = details.iter().copied().filter(|detail| !detail.is_empty()).collect();
+    let mut entry = format!("- {} ({})\n", one_line(name, 80), details.join(", "));
+    for (label, task) in [("First task", first_task), ("Latest task", last_task)] {
+        if !task.is_empty() && (label == "First task" || task != first_task) {
+            entry.push_str(&format!("  - {label}: {}\n", one_line(task, 300)));
+        }
+    }
+    entry
+}
+
+/// Overview of the project's other sessions, or `None` when there are none.
+fn sessions_overview(project: &Project, history: &[ClosedSession], session_id: &str) -> Option<String> {
+    let open: String = project
+        .sessions
+        .iter()
+        .filter(|session| session.id != session_id)
+        .map(|session| {
+            session_entry(
+                &session.name,
+                &[&session.runner.r#type, session.branch_name.as_deref().unwrap_or_default()],
+                &session.current_task,
+                "",
+            )
+        })
+        .collect();
+    let closed: String = history
+        .iter()
+        .rev()
+        .take(50)
+        .map(|entry| {
+            session_entry(
+                &entry.name,
+                &[&entry.runner_type, entry.branch.as_deref().unwrap_or_default()],
+                &entry.first_task,
+                &entry.last_task,
+            )
+        })
+        .collect();
+    if open.is_empty() && closed.is_empty() {
+        return None;
+    }
+    let mut text = "# Sessions of this project\n\nWritten by Code Bar whenever a session starts.\n".to_string();
+    for (title, list) in [("Open", open), ("Closed", closed)] {
+        if !list.is_empty() {
+            text.push_str(&format!("\n## {title}\n\n{list}"));
+        }
+    }
+    Some(text)
+}
+
+/// The text every session gets: the instructions in full, everything else as an index.
+fn context_document(
+    context: &Path,
+    instructions: &str,
+    knowledge: &[ContextFile],
+    project: &Project,
+    has_sessions: bool,
+) -> String {
+    let mut text = "# Project context\n\nShared by all sessions of this project. \
+        Written by Code Bar; changes to this file are lost.\n"
+        .to_string();
+    let mut section = |title: &str, body: String| {
+        text.push_str(&format!("\n## {title}\n\n{}\n", body.trim_end()));
+    };
+    if !instructions.trim().is_empty() {
+        section("Instructions", instructions.to_string());
+    }
+    if !knowledge.is_empty() {
+        let dir = context.join(KNOWLEDGE_DIR);
+        let files: String = knowledge
+            .iter()
+            .map(|file| format!("- `{}`\n", dir.join(&file.name).display()))
+            .collect();
+        section("Knowledge files", format!("Read one when it is relevant to the task.\n\n{files}"));
+    }
+    if project.project_memory {
+        section(
+            "Shared memory",
+            format!(
+                "Notes shared by all sessions are in `{}`. `MEMORY.md` there is the index, with one \
+                 line per note file. Read it before you start, and record facts that later sessions need.",
+                context.join(MEMORY_DIR).display()
+            ),
+        );
+    }
+    if !project.extra_repos.is_empty() {
+        let repos: String = project.repos().map(|repo| format!("- `{repo}`\n")).collect();
+        section("Repositories", repos);
+    }
+    if has_sessions {
+        section(
+            "Other sessions",
+            format!(
+                "`{}` lists what the other sessions of this project work on.",
+                context.join(SESSIONS_FILE).display()
+            ),
+        );
+    }
+    text
+}
+
+// ── Launch ────────────────────────────────────────────────────────
+
+/// What a CLI needs to pick up its project. The arguments go in front of the others.
+#[derive(Debug, Default)]
+pub struct LaunchContext {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    /// Claude settings are passed, so a `--settings` flag of the user would conflict.
+    has_settings: bool,
+}
+
+/// Batch files are started through cmd.exe, which interprets these even inside quotes.
+fn is_safe_argument(value: &str) -> bool {
+    !value
+        .chars()
+        .any(|ch| ch.is_control() || ch == '"' || (cfg!(windows) && "&|<>^%!".contains(ch)))
+}
+
+fn launch_settings_path(root: &Path, session_id: &str) -> Result<PathBuf> {
+    if !is_identifier(session_id) {
+        return Err(error("invalidName", session_id));
+    }
+    Ok(root.join(LAUNCH_DIR).join(format!("{session_id}.json")))
+}
+
+fn prepare(
+    root: &Path,
+    project: &Project,
+    session_id: &str,
+    runner_type: &str,
+    config: &CliConfig,
+) -> Result<LaunchContext> {
+    let context = context_dir(root, None)?;
+    let instructions = read_text(&context.join(INSTRUCTIONS_FILE))?;
+    let knowledge = list_files(&context_dir(root, Some(KNOWLEDGE_DIR))?)?;
+    let sessions = sessions_overview(project, &read_history(root)?, session_id);
+    let memory = context_dir(root, Some(MEMORY_DIR))?;
+    // An empty project changes nothing about how the CLI starts.
+    let has_context = !instructions.trim().is_empty()
+        || !knowledge.is_empty()
+        || project.project_memory
+        || !project.extra_repos.is_empty()
+        || sessions.is_some();
+
+    let write = |path: &Path, text: &str| write_atomically(path, text).map_err(|e| error("io", e));
+    let mut launch = LaunchContext::default();
+    let mut dirs = Vec::new();
+    let mut document = String::new();
+    if has_context {
+        if let Some(sessions) = &sessions {
+            write(&context.join(SESSIONS_FILE), sessions)?;
+        }
+        document = context_document(&context, &instructions, &knowledge, project, sessions.is_some());
+        dirs.push(context.to_string_lossy().to_string());
+        // Claude refuses to start with a missing folder and does not accept network paths.
+        dirs.extend(
+            project
+                .other_repos(session_id)
+                .into_iter()
+                .map(|repo| expand_path(repo))
+                .filter(|repo| !repo.starts_with("\\\\") && !repo.starts_with("//") && Path::new(repo).is_dir()),
+        );
+    }
+
+    if runner_type == "codex" {
+        if has_context {
+            // Passing our own developer instructions replaces the user's, so theirs move
+            // into the file. They may hold line breaks, which must not reach a command line.
+            let own = config
+                .codex_config()?
+                .get("developer_instructions")
+                .and_then(|value| value.as_str().map(str::trim))
+                .filter(|text| !text.is_empty())
+                .map(|text| format!("# Instructions from your Codex configuration\n\n{text}\n\n"))
+                .unwrap_or_default();
+            let path = context.join(CODEX_FILE);
+            write(&path, &format!("{own}{document}"))?;
+            launch.args.extend([
+                "-c".to_string(),
+                format!(
+                    "developer_instructions=Before anything else read the file {} and follow the instructions in it.",
+                    path.display()
+                ),
+            ]);
+        }
+        for dir in dirs {
+            launch.args.extend(["--add-dir".to_string(), dir]);
+        }
+    } else {
+        let mut settings = serde_json::Map::new();
+        if project.project_memory {
+            settings.insert("autoMemoryDirectory".into(), memory.to_string_lossy().into());
+        }
+        if has_context {
+            write(&context.join(CLAUDE_FILE), &document)?;
+            launch.args.push("--add-dir".to_string());
+            launch.args.extend(dirs);
+            launch
+                .env
+                .push(("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD".to_string(), "1".to_string()));
+        }
+        launch.has_settings = !settings.is_empty();
+        if has_context || launch.has_settings {
+            // `--add-dir` takes every value up to the next flag. This flag always follows it,
+            // so it can never take the prompt.
+            let path = launch_settings_path(root, session_id)?;
+            fs::create_dir_all(root.join(LAUNCH_DIR)).map_err(|e| io_error(root, e))?;
+            write(&path, &serde_json::Value::Object(settings).to_string())?;
+            launch
+                .args
+                .extend(["--settings".to_string(), path.to_string_lossy().to_string()]);
+        }
+    }
+
+    if let Some(unsafe_argument) = launch.args.iter().find(|arg| !is_safe_argument(arg)) {
+        return Err(error("unsafePath", unsafe_argument.clone()));
+    }
+    Ok(launch)
+}
+
+/// Write the files a session reads at launch and return what to add to its command line.
+pub fn prepare_launch(
+    app: &tauri::AppHandle,
+    project_id: &str,
+    session_id: &str,
+    runner_type: &str,
+) -> Result<LaunchContext> {
+    let root = project_root(app, project_id)?;
+    let project = Project::load(app, project_id)?;
+    let _guard = lock_projects();
+    prepare(&root, &project, session_id, runner_type, &CliConfig::from_env()?)
+}
+
+/// Add the project to a runner launch. Terminals that belong to no project are left alone.
+/// A failure does not block the session; it starts without the context and the UI is told.
+pub fn apply_to_launch(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    runner_type: &str,
+    args: &mut Vec<String>,
+    env: &mut Option<Vec<(String, String)>>,
+) {
+    let project_id = env
+        .iter()
+        .flatten()
+        .find(|(key, _)| key == "CODE_BAR_WORKSPACE_ID")
+        .map(|(_, value)| value.clone());
+    let (Some(project_id), "claude-code" | "codex") = (project_id, runner_type) else {
+        return;
+    };
+    let prepared = prepare_launch(app, &project_id, session_id, runner_type).and_then(|launch| {
+        let own_settings = args.iter().any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+        if launch.has_settings && own_settings {
+            return Err(error("settingsFlag", "--settings"));
+        }
+        Ok(launch)
+    });
+    match prepared {
+        Ok(launch) => {
+            args.splice(0..0, launch.args);
+            env.get_or_insert_default().extend(launch.env);
+        }
+        Err(e) => eprintln!("[projects] session {session_id} starts without its project: {} {}", e.code, e.detail),
+    }
+}
+
+// ── Existing Claude memory ────────────────────────────────────────
+
+/// Memory Claude already keeps for a repository of the project.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeMemory {
+    repo_path: String,
+    files: usize,
+}
+
+/// Claude names the folder after the root of the git repository, or the folder itself.
+fn claude_memory_dir(claude_dir: &Path, repo: &str) -> Option<PathBuf> {
+    let folder = PathBuf::from(expand_path(repo));
+    let git_root = folder
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(&folder);
+    let encoded = claude_project_dir_name(git_root);
+    fs::read_dir(claude_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&encoded))
+        .map(|entry| entry.path().join(MEMORY_DIR))
+        .filter(|dir| dir.is_dir())
+}
+
+fn memory_notes(dir: &Path) -> Result<Vec<ContextFile>> {
+    let mut files = list_files(dir)?;
+    files.retain(|file| file.name.to_ascii_lowercase().ends_with(".md"));
+    Ok(files)
+}
+
+fn find_memory(claude_dir: &Path, project: &Project) -> Vec<ClaudeMemory> {
+    project
+        .repos()
+        .filter_map(|repo| {
+            let files = memory_notes(&claude_memory_dir(claude_dir, repo)?).ok()?.len();
+            (files > 0).then(|| ClaudeMemory {
+                repo_path: repo.clone(),
+                files,
+            })
+        })
+        .collect()
+}
+
+/// Copy Claude's notes into the project. Nothing is overwritten: a note whose name is taken
+/// gets a new name, and indexes are joined. Copying again adds nothing.
+fn copy_memory(root: &Path, claude_dir: &Path, project: &Project) -> Result<usize> {
+    let target_dir = context_dir(root, Some(MEMORY_DIR))?;
+    let read = |path: &Path| fs::read(path).map_err(|e| io_error(path, e));
+    let mut copied = 0;
+    for repo in project.repos() {
+        let Some(source_dir) = claude_memory_dir(claude_dir, repo) else {
+            continue;
+        };
+        let suffix = crate::runtime_scope::repo_worktree_key(Path::new(repo));
+        let mut renamed = Vec::new();
+        for note in memory_notes(&source_dir)? {
+            if note.name == MEMORY_INDEX {
+                continue;
+            }
+            let source = source_dir.join(&note.name);
+            let mut target = target_dir.join(&note.name);
+            if target.exists() && read(&target)? != read(&source)? {
+                let name = format!("{}-{suffix}.md", &note.name[..note.name.len() - 3]);
+                target = target_dir.join(&name);
+                renamed.push((note.name, name));
+            }
+            if !target.exists() {
+                copy_into(&source, &target)?;
+                copied += 1;
+            }
+        }
+
+        let source_index = source_dir.join(MEMORY_INDEX);
+        if !source_index.is_file() {
+            continue;
+        }
+        let mut index = String::from_utf8_lossy(&read(&source_index)?).into_owned();
+        for (old, new) in renamed {
+            index = index.replace(&format!("]({old})"), &format!("]({new})"));
+        }
+        let target_index = target_dir.join(MEMORY_INDEX);
+        let existing = read_text(&target_index)?;
+        if index.trim().is_empty() || existing.contains(index.trim()) {
+            continue;
+        }
+        let joined = if existing.trim().is_empty() {
+            index
+        } else {
+            format!("{}\n\n{}\n", existing.trim_end(), index.trim())
+        };
+        write_atomically(&target_index, &joined).map_err(|e| error("io", e))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+#[tauri::command]
+pub async fn find_claude_memory(app: tauri::AppHandle, project_id: String) -> Result<Vec<ClaudeMemory>> {
+    let project = Project::load(&app, &project_id)?;
+    Ok(find_memory(&CliConfig::from_env()?.claude_dir, &project))
+}
+
+#[tauri::command]
+pub async fn copy_claude_memory(app: tauri::AppHandle, project_id: String) -> Result<usize> {
+    let root = project_root(&app, &project_id)?;
+    let project = Project::load(&app, &project_id)?;
+    let _guard = lock_projects();
+    copy_memory(&root, &CliConfig::from_env()?.claude_dir, &project)
 }
 
 // ── Commands ──────────────────────────────────────────────────────
@@ -547,6 +1071,139 @@ mod tests {
         assert!(read_history(&root).expect("read").is_empty());
         record_closed(&root, entry("3", "d")).expect("record after damage");
         assert_eq!(read_history(&root).expect("read").len(), 1);
+    }
+
+    fn project(repos: &[&Path]) -> Project {
+        let mut paths = repos.iter().map(|repo| repo.to_string_lossy().to_string());
+        Project {
+            id: "p".into(),
+            path: paths.next().unwrap_or_default(),
+            extra_repos: paths.collect(),
+            ..Project::default()
+        }
+    }
+
+    fn config(temp: &TempDir) -> CliConfig {
+        CliConfig {
+            claude_dir: temp.0.join(".claude"),
+            codex_dir: temp.0.join(".codex"),
+        }
+    }
+
+    #[test]
+    fn saved_projects_of_older_versions_load() {
+        let workspaces = serde_json::json!({ "state": { "workspaces": [
+            { "id": "1", "name": "App", "path": "/repo", "color": "blue", "createdAt": 1, "order": 0 },
+        ] } });
+        let sessions = serde_json::json!({ "state": { "sessions": [
+            { "id": "4", "name": "Fix", "workspaceId": "1", "currentTask": "t", "runner": { "type": "codex" } },
+            { "id": "5", "name": "Other", "workspaceId": "2" },
+        ] } });
+        let project = Project::from_saved(&workspaces, &sessions, "1").expect("project");
+        assert_eq!(project.path, "/repo");
+        assert!(!project.project_memory && project.extra_repos.is_empty());
+        assert_eq!(project.sessions.len(), 1);
+        assert_eq!(code(Project::from_saved(&workspaces, &sessions, "9")), "unknownProject");
+    }
+
+    #[test]
+    fn an_empty_project_leaves_the_command_line_alone() {
+        let temp = TempDir::new("empty");
+        for runner in ["claude-code", "codex"] {
+            let launch = prepare(&temp.root(), &project(&[&temp.0]), "1", runner, &config(&temp)).expect("prepare");
+            assert!(launch.args.is_empty() && launch.env.is_empty(), "{runner}: {launch:?}");
+        }
+    }
+
+    #[test]
+    fn claude_gets_the_context_and_the_prompt_stays_out_of_add_dir() {
+        let temp = TempDir::new("claude");
+        let root = temp.root();
+        let (main, extra) = (temp.0.join("main"), temp.0.join("extra"));
+        fs::create_dir_all(&main).and_then(|()| fs::create_dir_all(&extra)).expect("repos");
+        let missing = temp.0.join("missing");
+        let mut project = project(&[&main, &extra, &missing]);
+        project.project_memory = true;
+        project.sessions = vec![SavedSession {
+            id: "2".into(),
+            name: "Other session".into(),
+            current_task: "line one\nline two".into(),
+            ..SavedSession::default()
+        }];
+        save_text(&context_dir(&root, None).expect("dir").join(INSTRUCTIONS_FILE), "Use tabs.", "").expect("save");
+
+        let launch = prepare(&root, &project, "1", "claude-code", &config(&temp)).expect("prepare");
+        let context = root.join(CONTEXT_DIR);
+        let settings = root.join(LAUNCH_DIR).join("1.json");
+        let text = |path: &Path| path.to_string_lossy().to_string();
+        assert_eq!(
+            launch.args,
+            ["--add-dir".to_string(), text(&context), text(&extra), "--settings".to_string(), text(&settings)]
+        );
+        assert_eq!(launch.env[0].0, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD");
+
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings).expect("settings")).expect("json");
+        assert_eq!(written["autoMemoryDirectory"], text(&context.join(MEMORY_DIR)));
+        let document = fs::read_to_string(context.join(CLAUDE_FILE)).expect("CLAUDE.md");
+        assert!(document.contains("Use tabs."));
+        let sessions = fs::read_to_string(context.join(SESSIONS_FILE)).expect("SESSIONS.md");
+        assert!(sessions.contains("line one line two"));
+    }
+
+    #[test]
+    fn codex_keeps_the_users_developer_instructions() {
+        let temp = TempDir::new("codex");
+        let root = temp.root();
+        temp.file(
+            ".codex/config.toml",
+            "developer_instructions = \"\"\"\nSay \"hi\"\nfirst.\n\"\"\"\n[mcp_servers.a]\ncommand = \"x\"\n",
+        );
+        add_knowledge(&root, &temp.file("spec.md", "v1")).expect("knowledge");
+        let launch = prepare(&root, &project(&[&temp.0]), "1", "codex", &config(&temp)).expect("prepare");
+        assert_eq!(launch.args[0], "-c");
+        assert!(launch.args[1].starts_with("developer_instructions=") && launch.args[1].contains(CODEX_FILE));
+        assert_eq!(launch.args[2], "--add-dir");
+        assert_eq!(launch.args.len(), 4);
+        assert!(launch.args.iter().all(|arg| is_safe_argument(arg)));
+
+        let document = fs::read_to_string(root.join(CONTEXT_DIR).join(CODEX_FILE)).expect("CODEX.md");
+        assert!(document.contains("Say \"hi\"\nfirst.") && document.contains("spec.md"));
+
+        temp.file(".codex/config.toml", "token = \"secret");
+        let failure = prepare(&root, &project(&[&temp.0]), "1", "codex", &config(&temp)).expect_err("damaged");
+        assert_eq!(failure.code, "damagedConfig");
+        assert!(!failure.detail.contains("secret"));
+    }
+
+    #[test]
+    fn copying_claude_memory_keeps_both_sides() {
+        let temp = TempDir::new("memory");
+        let root = temp.root();
+        let repos = [temp.0.join("one"), temp.0.join("two")];
+        for (repo, text) in repos.iter().zip(["first", "second"]) {
+            fs::create_dir_all(repo.join(".git")).expect("repo");
+            let dir = format!(".claude/projects/{}/memory", claude_project_dir_name(repo));
+            temp.file(&format!("{dir}/style.md"), text);
+            temp.file(&format!("{dir}/MEMORY.md"), &format!("- [Style](style.md) {text}\n"));
+        }
+        let project = project(&[&repos[0], &repos[1]]);
+        let claude_dir = config(&temp).claude_dir;
+        let found: Vec<usize> = find_memory(&claude_dir, &project).iter().map(|memory| memory.files).collect();
+        assert_eq!(found, [2, 2]);
+
+        assert_eq!(copy_memory(&root, &claude_dir, &project).expect("copy"), 4);
+        assert_eq!(copy_memory(&root, &claude_dir, &project).expect("copy again"), 0);
+        let dir = context_dir(&root, Some(MEMORY_DIR)).expect("dir");
+        assert_eq!(fs::read_to_string(dir.join("style.md")).expect("note"), "first");
+        let index = fs::read_to_string(dir.join(MEMORY_INDEX)).expect("index");
+        let renamed = index
+            .lines()
+            .find(|line| line.ends_with("second"))
+            .and_then(|line| line.split(['(', ')']).nth(1))
+            .expect("second link");
+        assert_eq!(fs::read_to_string(dir.join(renamed)).expect("renamed note"), "second");
+        assert_eq!(find_memory(&claude_dir, &project).len(), 2, "originals stay");
     }
 
     #[cfg(windows)]

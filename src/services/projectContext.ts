@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { flushUiState } from "../store/persistStorage";
+import { useWorkspaceStore, type Workspace } from "../store/workspaceStore";
 
 /// `code` is translated under `projects.errors`, `detail` names the file or the OS error.
 export interface ProjectError {
@@ -60,6 +62,25 @@ export const pickProjectKnowledge = (projectId: string, replace?: string) =>
 
 export const removeProjectKnowledge = (projectId: string, name: string) =>
   invoke<void>("remove_project_knowledge", { projectId, name });
+
+/// Memory Claude already keeps for the project's repositories.
+export interface ClaudeMemory {
+  repoPath: string;
+  files: number;
+}
+
+export const findClaudeMemory = (projectId: string) =>
+  invoke<ClaudeMemory[]>("find_claude_memory", { projectId });
+
+/// Copies Claude's notes into the project and leaves the originals. Returns the number copied.
+export const copyClaudeMemory = (projectId: string) =>
+  invoke<number>("copy_claude_memory", { projectId });
+
+/// The backend reads project settings from the saved state, so a change is written out at once.
+export async function updateProjectSettings(projectId: string, patch: Partial<Pick<Workspace, "projectMemory">>) {
+  useWorkspaceStore.getState().updateWorkspace(projectId, patch);
+  await flushUiState();
+}
 
 export const deleteProjectContext = (projectId: string) =>
   invoke<void>("delete_project_context", { projectId });

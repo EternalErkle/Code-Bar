@@ -388,6 +388,14 @@ fn read_ui_state(app: &tauri::AppHandle, key: &str) -> Result<Option<String>, St
     }
 }
 
+/// Parsed content of a state file the UI owns.
+pub fn read_saved_json(app: &tauri::AppHandle, key: &str) -> Result<Option<serde_json::Value>, String> {
+    let _guard = lock_state();
+    read_ui_state(app, key)?
+        .map(|content| serde_json::from_str(&content).map_err(|e| format!("{key}: {e}")))
+        .transpose()
+}
+
 fn write_ui_state(app: &tauri::AppHandle, key: &str, value: &str) -> Result<(), String> {
     let path = ui_state_file(app, key)?;
     if let Some(parent) = path.parent() {
@@ -598,7 +606,7 @@ struct ClaudeHistoryIndex {
 
 /// Claude names a project directory after the folder path, with every character that is not
 /// an ASCII letter or digit replaced by `-`.
-fn claude_project_dir_name(folder: &Path) -> String {
+pub(crate) fn claude_project_dir_name(folder: &Path) -> String {
     folder
         .to_string_lossy()
         .chars()

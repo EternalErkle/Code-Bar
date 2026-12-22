@@ -30,6 +30,8 @@ export interface Workspace {
   /// 新建 session 时预选的隔离方式与基础分支
   defaultIsolation?: Exclude<SessionIsolation, "existing">;
   defaultBaseBranch?: string;
+  /// Claude keeps its memory in the project folder instead of its own.
+  projectMemory?: boolean;
 }
 
 interface WorkspaceStore {
@@ -39,7 +41,7 @@ interface WorkspaceStore {
   removeWorkspace: (id: string) => void;
   setActiveWorkspace: (id: string) => void;
   bringToFront: (id: string) => void;
-  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch">>) => void;
+  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch" | "projectMemory">>) => void;
 }
 
 let _wid = Date.now();

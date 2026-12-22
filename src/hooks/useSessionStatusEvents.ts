@@ -23,13 +23,15 @@ export function useSessionStatusEvents() {
 
     const unlisteners = [
       listen<{ session_id: string }>("pty-running", ({ payload }) => {
-        if (findSession(payload.session_id)?.status === "running") return;
+        const status = findSession(payload.session_id)?.status;
+        if (status === "running" || status === "suspended") return;
         updateSession(payload.session_id, { status: "running" });
       }),
 
       listen<WaitingPayload>("pty-waiting", ({ payload }) => {
         const session = findSession(payload.session_id);
-        if (!session) return;
+        // A suspended session has no process, so this event is a late one
+        if (!session || session.status === "suspended") return;
         const reason = payload.reason ?? "done";
         if (session.status === "waiting" && session.waitingReason === reason) return;
         updateSession(session.id, { status: "waiting", waitingReason: reason });

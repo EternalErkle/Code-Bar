@@ -296,6 +296,7 @@ pub fn emit_session_status(app: &AppHandle, session_id: &str, change: SessionSta
         ),
         SessionStatusChange::Waiting { reason, notified } => {
             if reason == WaitingReason::Permission {
+                crate::session_activity::awaiting_answer(session_id);
                 lock(&PERMISSION_PROMPTS)
                     .get_or_insert_with(HashSet::new)
                     .insert(session_id.to_string());

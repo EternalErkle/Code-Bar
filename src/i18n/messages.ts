@@ -52,6 +52,12 @@ const messages = {
       },
     },
     settings: {
+      autoSuspend: {
+        title: "闲置会话",
+        never: "从不",
+        minutes: "{{minutes}} 分钟",
+        description: "未显示且空闲超过此时间的 Claude 会话会被关闭以释放内存，再次打开时继续同一对话。仍有后台任务、定时唤醒或未发送文字的会话不受影响。会话在后台任务之外自行启动的程序也会一并关闭。Codex 不报告后台任务，因此不会自动挂起。",
+      },
       title: "设置",
       tabs: {
         appearance: "外观设置",
@@ -231,7 +237,8 @@ const messages = {
       emptyList: "点击「+ 新建」开始新会话",
       suspend: "挂起",
       resume: "恢复",
-      resumeToWaiting: "恢复为需要操作",
+      suspendHint: "关闭 CLI 以释放内存。打开会话时继续同一对话，后台任务会停止。",
+      resumeHint: "打开会话并继续对话",
       openFileTree: "打开文件树",
       expandTerminal: "展开终端",
       removeSession: "删除会话",
@@ -745,6 +752,12 @@ const messages = {
       },
     },
     settings: {
+      autoSuspend: {
+        title: "Idle sessions",
+        never: "Never",
+        minutes: "{{minutes}} min",
+        description: "Closes a Claude session that has been idle and off screen for this long, which frees its memory. Opening it continues the same conversation. Sessions with background tasks, scheduled wake-ups or unsent text stay open. Programs a session started outside Claude's background tasks close with it. Codex does not report background tasks, so its sessions are never closed automatically.",
+      },
       title: "Settings",
       tabs: {
         appearance: "Appearance",
@@ -924,7 +937,8 @@ const messages = {
       emptyList: "Click '+ New' to start a session",
       suspend: "Suspend",
       resume: "Resume",
-      resumeToWaiting: "Resume to waiting",
+      suspendHint: "Closes the CLI to free memory. Opening the session continues the conversation. Background tasks stop.",
+      resumeHint: "Open the session and continue the conversation",
       openFileTree: "Open file tree",
       expandTerminal: "Expand terminal",
       removeSession: "Delete session",
@@ -1441,6 +1455,12 @@ const messages = {
       },
     },
     settings: {
+      autoSuspend: {
+        title: "الجلسات الخاملة",
+        never: "أبدًا",
+        minutes: "{{minutes}} دقيقة",
+        description: "يُغلق جلسة Claude التي ظلت خاملة وغير معروضة طوال هذه المدة لتحرير ذاكرتها. يؤدي فتحها إلى متابعة المحادثة نفسها. تبقى الجلسات التي لديها مهام في الخلفية أو تنبيهات مجدولة أو نص غير مُرسل مفتوحة. تُغلق معها البرامج التي شغّلتها الجلسة خارج مهام Claude في الخلفية. لا يُبلغ Codex عن مهام الخلفية، لذلك لا تُغلق جلساته تلقائيًا.",
+      },
       title: "الإعدادات",
       tabs: {
         appearance: "المظهر",
@@ -1620,7 +1640,8 @@ const messages = {
       emptyList: "انقر على '+ جديد' لبدء جلسة",
       suspend: "تعليق",
       resume: "استئناف",
-      resumeToWaiting: "استئناف إلى حالة الانتظار",
+      suspendHint: "يُغلق أداة CLI لتحرير الذاكرة. يؤدي فتح الجلسة إلى متابعة المحادثة، وتتوقف مهام الخلفية.",
+      resumeHint: "افتح الجلسة وتابع المحادثة",
       openFileTree: "فتح شجرة الملفات",
       expandTerminal: "توسيع الطرفية",
       removeSession: "حذف الجلسة",

@@ -13,6 +13,7 @@ import { useWorkbenchStore } from "../store/workbenchStore";
 import { useShallow } from "zustand/react/shallow";
 import { useSettingsStore, RUNNER_LABELS, isGlassTheme } from "../store/settingsStore";
 import { showExplorer, showSessionSurface } from "../services/workbenchCommands";
+import { canSuspend, suspendSession } from "../services/sessionSuspend";
 
 // ── 状态配置（使用 CSS 变量）────────────────────────────────
 const STATUS_CONFIG: Record<SessionStatus, {
@@ -261,7 +262,7 @@ const SessionCard = memo(function SessionCard({
           pointerEvents: showActions ? "auto" : "none",
           transition: "opacity 0.12s",
         }}>
-          {(isWaiting || isSuspended) && (
+          {((canSuspend(session) && !isOpened) || isSuspended) && (
             <button
               onClick={(e) => { e.stopPropagation(); onRotateSuspend(); }}
               onMouseDown={(e) => {
@@ -276,7 +277,7 @@ const SessionCard = memo(function SessionCard({
                 e.currentTarget.style.color = isSuspended ? "#6B7280" : "var(--ci-text-dim)";
                 e.currentTarget.style.opacity = "1";
               }}
-              title={isWaiting ? t("session.suspend") : t("session.resumeToWaiting")}
+              title={isWaiting ? t("session.suspendHint") : t("session.resumeHint")}
               style={{
                 background: "none",
                 border: "none",
@@ -373,8 +374,7 @@ export function SessionList() {
     activeSessionId,
     expandedSessionId,
     sessionOrderByWorkspace,
-    reorderWorkspaceSessionsByVisibleMove,
-    updateSession,
+    reorderWorkspaceSessionsByVisibleMove,
   } = useSessionStore(
     useShallow((s) => ({
       sessions: s.sessions,
@@ -382,7 +382,6 @@ export function SessionList() {
       expandedSessionId: s.expandedSessionId,
       sessionOrderByWorkspace: s.sessionOrderByWorkspace,
       reorderWorkspaceSessionsByVisibleMove: s.reorderWorkspaceSessionsByVisibleMove,
-      updateSession: s.updateSession,
     }))
   );
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
@@ -525,9 +524,8 @@ export function SessionList() {
                         setSessionToRemove(session);
                       }}
                       onRotateSuspend={() => {
-                        updateSession(session.id, {
-                          status: session.status === "waiting" ? "suspended" : "waiting",
-                        });
+                        if (session.status === "suspended") showSessionSurface(session.id);
+                        else void suspendSession(session.id);
                       }}
                     />
                   </SortableSessionCard>

@@ -983,17 +983,26 @@ fn dispatch_hook_event(app: &tauri::AppHandle, source: HookSource, json: &Value)
     }
 
     match event_name {
+        "SessionStart"
+            if !from_subagent && matches!(text("source"), Some("startup" | "resume")) =>
+        {
+            crate::session_activity::opened(&session_id);
+        }
         "UserPromptSubmit" if !from_subagent => {
+            crate::session_activity::prompt_submitted(&session_id);
             emit_session_status(app, &session_id, SessionStatusChange::Running);
         }
-        "Stop" if !from_subagent => emit_session_status(
-            app,
-            &session_id,
-            SessionStatusChange::Waiting {
-                reason: WaitingReason::Done,
-                notified: false,
-            },
-        ),
+        "Stop" if !from_subagent => {
+            crate::session_activity::turn_ended(&session_id, background_work(json));
+            emit_session_status(
+                app,
+                &session_id,
+                SessionStatusChange::Waiting {
+                    reason: WaitingReason::Done,
+                    notified: false,
+                },
+            );
+        }
         "StopFailure" if !from_subagent => {
             let message = text("error").map(ToString::to_string).unwrap_or_else(|| {
                 crate::i18n::translate(locale, "notifications.unknown_error", &[])
@@ -1023,6 +1032,13 @@ fn dispatch_hook_event(app: &tauri::AppHandle, source: HookSource, json: &Value)
         }
         _ => {}
     }
+}
+
+/// Whether the CLI still has tasks running or wake-ups scheduled after its turn.
+/// `None` when it does not report both, which must not be read as "nothing running".
+fn background_work(json: &Value) -> Option<bool> {
+    let count = |key: &str| json.get(key)?.as_array().map(Vec::len);
+    Some(count("background_tasks")? + count("session_crons")? > 0)
 }
 
 /// What a Claude notification says about the session, if anything.
@@ -1253,6 +1269,16 @@ mod tests {
                 "PostToolUse": [],
             },
         }))
+    }
+
+    #[test]
+    fn background_work_is_unknown_unless_both_lists_are_reported() {
+        let task = json!({ "id": "1", "type": "shell" });
+        assert_eq!(background_work(&json!({})), None);
+        assert_eq!(background_work(&json!({ "background_tasks": [] })), None);
+        assert_eq!(background_work(&json!({ "background_tasks": [], "session_crons": [] })), Some(false));
+        assert_eq!(background_work(&json!({ "background_tasks": [task], "session_crons": [] })), Some(true));
+        assert_eq!(background_work(&json!({ "background_tasks": [], "session_crons": [{}] })), Some(true));
     }
 
     #[test]

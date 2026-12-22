@@ -15,6 +15,7 @@ mod pty;
 mod quit;
 mod runtime_scope;
 mod session_files;
+mod session_activity;
 mod session_lifecycle;
 mod session_search;
 mod state;
@@ -216,6 +217,7 @@ pub fn run() {
             git::worktree::find_missing_folders,
             // PTY 终端
             pty::start_pty_session,
+            session_activity::list_idle_sessions,
             pty::resolve_user_shell,
             pty::write_pty,
             pty::resize_pty,

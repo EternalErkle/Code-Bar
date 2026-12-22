@@ -11,7 +11,7 @@ import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppI18n } from "../i18n";
 import { SessionDetail } from "./SessionDetail";
-import { resetWorkbenchMode } from "../services/workbenchCommands";
+import { resetWorkbenchMode, selectVisibleSessionId } from "../services/workbenchCommands";
 import { useSessionStore } from "../store/sessionStore";
 import { useWorkspaceStore } from "../store/workspaceStore";
 
@@ -26,13 +26,9 @@ function handleWindowDragPointerDown(event: ReactPointerEvent<HTMLElement>) {
   void getCurrentWindow().startDragging().catch(() => {});
 }
 
-/// The open session, if it belongs to the workspace on screen.
 export function useVisibleSessionId() {
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
-  return useSessionStore((s) => {
-    const session = s.sessions.find((item) => item.id === s.expandedSessionId);
-    return session?.workspaceId === activeWorkspaceId ? session.id : null;
-  });
+  return useSessionStore((s) => selectVisibleSessionId(s, activeWorkspaceId));
 }
 
 /// Renders SessionDetail into a container that outlives the center pane. Opening the

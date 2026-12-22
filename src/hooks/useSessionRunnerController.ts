@@ -103,6 +103,8 @@ export function useSessionRunnerController({
       updateSession(sessionId, { providerSessionId: undefined });
     }
 
+    if (current.status === "suspended") updateSession(sessionId, { status: "idle" });
+
     const args = buildRunnerLaunchArgs(
       current.runner,
       resolvePermissionMode(current.permissionMode),
@@ -125,7 +127,9 @@ export function useSessionRunnerController({
 
   // 绑定可能在组件挂载之后才由启动恢复流程补上
   useEffect(() => {
-    if (!isOpen || launch || request || !canResume) return;
+    if (!isOpen || request || !canResume) return;
+    // 已挂起的会话保留着旧终端，但进程已停止，打开时要恢复
+    if (launch && findSession(sessionId)?.status !== "suspended") return;
     setRequest({ prompt: null, resume: true });
   // 只在打开面板时检查：用户正在填写新任务时不能被打断
   // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -282,6 +282,7 @@ impl PtyRegistry {
         let info = meta.remove(session_id)?;
         let process = lock_or_recover(&self.processes).remove(session_id);
         let io = lock_or_recover(&self.io).remove(session_id);
+        crate::session_activity::exited(session_id, info.generation);
         self.teardowns.begin(session_id);
         Some(TakenSession {
             process,
@@ -439,6 +440,7 @@ impl PtyRegistry {
                     generation,
                 },
             );
+            crate::session_activity::launched(&session_id, generation);
             let refused = if self.shutting_down.load(Ordering::SeqCst) {
                 self.take_locked(&mut meta, &session_id)
             } else {
@@ -920,6 +922,7 @@ pub async fn write_pty(
     let Some((writer, _)) = registry(&app).writer(&session_id) else {
         return Ok(());
     };
+    crate::session_activity::input(&session_id, &bytes);
     tokio::task::spawn_blocking(move || {
         lock_or_recover(&writer)
             .write_all(&bytes)
@@ -950,6 +953,7 @@ pub async fn send_pty_query(
     let Some((writer, bracketed)) = registry(&app).writer(&session_id) else {
         return Err(ERR_NOT_RUNNING.to_string());
     };
+    crate::session_activity::input(&session_id, query.as_bytes());
     tokio::task::spawn_blocking(move || {
         let bytes = paste_bytes(&query, bracketed.load(Ordering::Relaxed));
         let mut writer = lock_or_recover(&writer);

@@ -5,6 +5,7 @@ import { useSettingsStore, isGlassTheme, type SettingsPageId } from "../store/se
 import { handleTabListKeyDown } from "./ui/tabKeys";
 import { IntegrationSettings } from "./settings/IntegrationSettings";
 import { LanguageSettings } from "./settings/LanguageSettings";
+import { AutoSuspendSettings } from "./settings/AutoSuspendSettings";
 import { RunnerSettings } from "./settings/RunnerSettings";
 import { SidePanelSettings } from "./settings/SidePanelSettings";
 import { TerminalFontSettings } from "./settings/TerminalFontSettings";
@@ -18,7 +19,7 @@ import { ThemeSettings } from "./settings/ThemeSettings";
 const PAGES: Record<SettingsPageId, ComponentType[]> = {
   system: [LanguageSettings, IntegrationSettings, WindowSettings, WorktreeLocationSetting],
   appearance: [ThemeSettings, TerminalFontSettings],
-  runners: [RunnerSettings],
+  runners: [RunnerSettings, AutoSuspendSettings],
   components: [SidePanelSettings],
 };
 const PAGE_IDS = Object.keys(PAGES) as SettingsPageId[];

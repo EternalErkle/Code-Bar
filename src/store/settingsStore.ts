@@ -105,6 +105,13 @@ export function parseCliArgs(text: string | undefined): string[] {
   return args;
 }
 
+export const AUTO_SUSPEND_MINUTES = [0, 15, 30, 60, 120] as const;
+export type AutoSuspendMinutes = (typeof AUTO_SUSPEND_MINUTES)[number];
+
+export function normalizeAutoSuspendMinutes(value: unknown): AutoSuspendMinutes {
+  return AUTO_SUSPEND_MINUTES.find((minutes) => minutes === value) ?? 30;
+}
+
 export interface Settings {
   runner: RunnerConfig;
   runnerProfiles: RunnerProfiles;
@@ -118,6 +125,8 @@ export interface Settings {
   worktreeLocation: string;
   /** Closing the window hides it instead of quitting. Ignored on macOS, which always hides. */
   keepRunningInTray: boolean;
+  /** Minutes before an idle, hidden session is suspended. 0 turns it off. */
+  autoSuspendMinutes: AutoSuspendMinutes;
   widgetPanelTab: WidgetPanelTab;
   widgetPanelVisibility: WidgetPanelVisibility;
 }
@@ -178,6 +187,7 @@ const DEFAULT_SETTINGS: Settings = {
   splitWidgetPanelCollapsed: true,
   worktreeLocation: "",
   keepRunningInTray: false,
+  autoSuspendMinutes: 30,
   widgetPanelTab: "usage",
   widgetPanelVisibility: { terminal: true, usage: true },
 };
@@ -292,6 +302,7 @@ export const useSettingsStore = create<SettingsStore>()(
             splitWidgetPanelCollapsed: persistedSettings.splitWidgetPanelCollapsed === true,
             worktreeLocation: typeof persistedSettings.worktreeLocation === "string" ? persistedSettings.worktreeLocation : "",
             keepRunningInTray: persistedSettings.keepRunningInTray === true,
+            autoSuspendMinutes: normalizeAutoSuspendMinutes(persistedSettings.autoSuspendMinutes),
             widgetPanelTab: normalizeWidgetPanelTab(persistedSettings.widgetPanelTab),
             widgetPanelVisibility: normalizeWidgetPanelVisibility(persistedSettings.widgetPanelVisibility, legacyCanvas),
             runnerProfiles,

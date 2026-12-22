@@ -34,6 +34,7 @@ import { useWorkspaceStore } from "./store/workspaceStore";
 import { useWorkbenchStore } from "./store/workbenchStore";
 import { refreshScm, setScmWatchError } from "./services/scmCommands";
 import { notifyWatchBatch } from "./services/watchEvents";
+import { suspendIdleSessions } from "./services/sessionSuspend";
 import { useExplorerStore, type ExplorerEntry } from "./store/explorerStore";
 import { useEditorStore } from "./store/editorStore";
 import { EditorOverlays } from "./components/editor/EditorOverlays";
@@ -415,6 +416,14 @@ export default function App() {
     };
   }, [updateSession]);
 
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const timer = setInterval(() => {
+      suspendIdleSessions().catch((error) => console.warn("[suspend]", error));
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
   // ── 监听 Rust 侧事件 ──────────────────────────────────────
   useEffect(() => {
     // 非 Tauri 环境（纯浏览器 dev）下 listen 会因为缺少 __TAURI_INTERNALS__ 而报错，跳过
@@ -446,7 +455,7 @@ export default function App() {
       "pty-exit",
       ({ payload }) => {
         const s = useSessionStore.getState().sessions.find((x) => x.id === payload.session_id);
-        if (s && s.status !== "done" && s.status !== "error") {
+        if (s && s.status !== "done" && s.status !== "error" && s.status !== "suspended") {
           updateSession(payload.session_id, { status: "done" });
         }
       }

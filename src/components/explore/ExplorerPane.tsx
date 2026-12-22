@@ -1,164 +1,73 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { DndContext, DragOverlay, PointerSensor, pointerWithin, useDroppable, useSensor, useSensors, type DragEndEvent, type DragOverEvent } from "@dnd-kit/core";
 import { useShallow } from "zustand/react/shallow";
-import {
-  ChevronDown,
-  ChevronRight,
-  FileCode2,
-  Folder,
-  RefreshCw,
-} from "lucide-react";
+import { ChevronsDownUp, Eye, EyeOff, FilePlus, FolderPlus, RefreshCw, Search, X } from "lucide-react";
+import { useVirtualRows } from "../../hooks/useVirtualRows";
 import { useAppI18n } from "../../i18n";
-import { openFile, loadDirectory } from "../../services/editorCommands";
-import { showScm, resetWorkbenchMode } from "../../services/workbenchCommands";
+import { loadDirectory, openFile } from "../../services/editorCommands";
+import { copyAbsolutePath, createEntry, renameEntry, revealInFileManager, trashEntry } from "../../services/fileCommands";
+import { describeFileError } from "../../services/fileErrors";
+import { showExplorerSearch } from "../../services/workbenchCommands";
 import { useEditorBufferStore } from "../../store/editorBufferStore";
-import { getExplorerDirectoryError, getExplorerDirectoryLoading, hasExplorerDirectorySnapshot, selectExplorerViewModel, useExplorerStore, type ExplorerVisibleRow } from "../../store/explorerStore";
-import { EMPTY_SCM_GROUPS, useScmStore } from "../../store/scmStore";
-import { useSettingsStore } from "../../store/settingsStore";
+import { buildTabId } from "../../store/editorStore";
+import { buildExplorerRows, joinPath, parentPathOf, useExplorerStore, visibleDirectories, type ExplorerEntry, type ExplorerRow } from "../../store/explorerStore";
+import { refreshFileIndex, useFileIndexStore } from "../../store/fileIndexStore";
 import { type ClaudeSession } from "../../store/sessionStore";
-
-type FileStatusKind = "added" | "modified" | "deleted" | "renamed" | "untracked" | "conflicted";
+import { askChoice } from "../ui/ChoiceDialog";
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../ui/ContextMenu";
+import { ExplorerEntryRow, ExplorerNameInput, ROW_HEIGHT, rowId, rowIndent, type ExplorerRowActions } from "./ExplorerRowView";
+import { useFileStatus } from "./fileStatus";
+import "../ui/workbench.css";
 
 const EMPTY_PATHS: string[] = [];
+const MAX_FILTER_RESULTS = 500;
+const EXPAND_ON_HOVER_DELAY = 700;
 
-function FileStatusGlyph({ kind }: { kind: FileStatusKind | null }) {
-  const color = kind === "conflicted"
-    ? "var(--ci-red)"
-    : kind === "untracked" || kind === "added"
-    ? "var(--ci-green)"
-    : kind === "deleted"
-    ? "var(--ci-red)"
-    : kind === "renamed"
-    ? "var(--ci-purple)"
-    : kind === "modified"
-    ? "var(--ci-yellow)"
-    : "var(--ci-text-dim)";
-  const text = kind === "conflicted"
-    ? "!"
-    : kind === "untracked"
-    ? "U"
-    : kind === "added"
-    ? "A"
-    : kind === "deleted"
-    ? "D"
-    : kind === "renamed"
-    ? "R"
-    : kind === "modified"
-    ? "M"
-    : "";
-  return <span style={{ color, fontSize: 10, width: 12, textAlign: "center", fontWeight: 700 }}>{text}</span>;
+type Edit =
+  | { type: "create"; dir: string; directory: boolean }
+  | { type: "rename"; entry: ExplorerEntry };
+
+type DisplayRow = ExplorerRow | { type: "create"; key: string; depth: number; dir: string; directory: boolean };
+
+/// 把筛选出的路径重建成一棵全部展开的树
+function buildFilterRows(paths: string[]): ExplorerRow[] {
+  const children = new Map<string, Map<string, ExplorerEntry>>();
+  const add = (path: string, kind: ExplorerEntry["kind"]) => {
+    const parent = parentPathOf(path);
+    const siblings = children.get(parent) ?? new Map<string, ExplorerEntry>();
+    if (!children.has(parent)) {
+      children.set(parent, siblings);
+      if (parent) add(parent, "dir");
+    }
+    siblings.set(path, { name: path.slice(parent ? parent.length + 1 : 0), path, kind });
+  };
+  paths.forEach((path) => add(path, "file"));
+
+  const rows: ExplorerRow[] = [];
+  const walk = (dir: string, depth: number) => {
+    [...(children.get(dir)?.values() ?? [])]
+      .sort((a, b) => a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1)
+      .forEach((entry) => {
+        rows.push({ type: "entry", key: entry.path, entry, depth, parentPath: dir, ignored: false, loading: false });
+        if (entry.kind === "dir") walk(entry.path, depth + 1);
+      });
+  };
+  walk("", 0);
+  return rows;
 }
 
-const rowBaseStyle = {
-  width: "100%",
-  display: "flex",
-  alignItems: "center",
-  gap: 6,
-  minHeight: 22,
-  border: "none",
-  background: "transparent",
-  textAlign: "left" as const,
-};
-
-interface ExplorerRowProps {
-  node: ExplorerVisibleRow;
-  isOpen: boolean;
-  isSelected: boolean;
-  isHovered: boolean;
-  isTouched: boolean;
-  isDirty: boolean;
-  statusKind: FileStatusKind | null;
-  activeBackground: string;
-  hoverBackground: string;
-  onToggleDir: (path: string) => void;
-  onOpenFile: (path: string, preview: boolean) => void;
-  onHoverEnter: (key: string) => void;
-  onHoverLeave: (key: string) => void;
+function withEditRow(rows: ExplorerRow[], edit: Edit | null): DisplayRow[] {
+  if (edit?.type !== "create") return rows;
+  const parentIndex = rows.findIndex((row) => row.type === "entry" && row.entry.path === edit.dir);
+  const parent = rows[parentIndex];
+  const input: DisplayRow = { type: "create", key: "create", depth: parent ? parent.depth + 1 : 0, dir: edit.dir, directory: edit.directory };
+  return [...rows.slice(0, parentIndex + 1), input, ...rows.slice(parentIndex + 1)];
 }
 
-// 行拆成 memo 组件：悬停/脏标记变化时只有相关行重渲染，
-// 不再连带把整棵树的 DOM 重新走一遍。
-const ExplorerRow = memo(function ExplorerRow({
-  node,
-  isOpen,
-  isSelected,
-  isHovered,
-  isTouched,
-  isDirty,
-  statusKind,
-  activeBackground,
-  hoverBackground,
-  onToggleDir,
-  onOpenFile,
-  onHoverEnter,
-  onHoverLeave,
-}: ExplorerRowProps) {
-  const handleEnter = useCallback(() => onHoverEnter(node.key), [node.key, onHoverEnter]);
-  const handleLeave = useCallback(() => onHoverLeave(node.key), [node.key, onHoverLeave]);
-
-  if (node.type === "dir") {
-    return (
-      <div>
-        <button
-          onClick={() => onToggleDir(node.path)}
-          onMouseEnter={handleEnter}
-          onMouseLeave={handleLeave}
-          style={{
-            ...rowBaseStyle,
-            padding: "0 10px",
-            paddingInlineStart: 8 + node.depth * 14,
-            background: isHovered ? hoverBackground : "transparent",
-            color: isHovered ? "var(--ci-text)" : "var(--ci-text-muted)",
-            cursor: "pointer",
-            outline: isTouched ? "1px solid var(--ci-accent-bdr)" : "none",
-            outlineOffset: -1,
-          }}
-        >
-          <span style={{ width: 12, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ci-text-dim)", flexShrink: 0 }}>
-            {isOpen ? <ChevronDown size={12} strokeWidth={1.8} /> : <ChevronRight size={12} strokeWidth={1.8} />}
-          </span>
-          <span style={{ width: 12, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ci-text-dim)", flexShrink: 0 }}>
-            <Folder size={12} strokeWidth={1.8} />
-          </span>
-          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} data-row-index={node.index}>{node.name}</span>
-          {node.loading && <span style={{ marginInlineStart: "auto", fontSize: 10, color: "var(--ci-text-dim)" }}>…</span>}
-        </button>
-        {node.error && (
-          <div style={{ paddingInlineStart: 34 + node.depth * 14, paddingTop: 2, paddingBottom: 6, fontSize: 10, color: "var(--ci-deleted-text)" }}>
-            {node.error}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <button
-      onClick={() => onOpenFile(node.path, true)}
-      onDoubleClick={() => onOpenFile(node.path, false)}
-      onMouseEnter={handleEnter}
-      onMouseLeave={handleLeave}
-      style={{
-        ...rowBaseStyle,
-        padding: "0 10px",
-        paddingInlineStart: 24 + node.depth * 14,
-        background: isSelected ? activeBackground : isHovered ? hoverBackground : "transparent",
-        color: isSelected || isHovered ? "var(--ci-text)" : "var(--ci-text-muted)",
-        cursor: "pointer",
-        borderInlineStart: isSelected ? "1px solid var(--ci-accent)" : "1px solid transparent",
-        outline: isTouched ? "1px solid var(--ci-accent-bdr)" : "none",
-        outlineOffset: -1,
-      }}
-      title={node.path}
-    >
-      <FileStatusGlyph kind={statusKind} />
-      <span style={{ width: 12, display: "flex", alignItems: "center", justifyContent: "center", color: isSelected ? "var(--ci-text)" : "var(--ci-text-dim)", flexShrink: 0 }}>
-        <FileCode2 size={11} strokeWidth={1.8} />
-      </span>
-      <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} data-row-index={node.index}>{node.name}</span>
-      {isDirty && <span style={{ color: "var(--ci-accent)", fontSize: 10, marginInlineStart: "auto" }}>●</span>}
-    </button>
-  );
-});
+function RootDropArea({ children }: { children: React.ReactNode }) {
+  const { setNodeRef } = useDroppable({ id: "drop-root", data: { dir: "" } });
+  return <div ref={setNodeRef} style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>{children}</div>;
+}
 
 export function ExplorerPane({
   session,
@@ -167,220 +76,441 @@ export function ExplorerPane({
   session: ClaudeSession;
   onRefreshDiff: (sessionId?: string | null, options?: { reloadExplorer?: boolean }) => void;
 }) {
-  const { t } = useAppI18n();
-  const theme = useSettingsStore((s) => s.settings.theme);
-  const scmSnapshot = useScmStore((s) => s.snapshotBySessionId[session.id]?.files ?? session.diffFiles);
-  const scmGroups = useScmStore((s) => s.statusBySessionId[session.id] ?? EMPTY_SCM_GROUPS);
+  const { t, isRtl } = useAppI18n();
+  const sessionId = session.id;
+  const statusOf = useFileStatus(session);
 
-  // 只订阅本 session 中处于未保存状态的 tab id。订阅整张 buffersByTabId
-  // 会让编辑器里的每次按键都重渲染整棵文件树。
-  const dirtyTabIds = useEditorBufferStore(useShallow((s) => {
-    const prefix = `code:${session.id}:`;
-    const ids: string[] = [];
-    Object.entries(s.buffersByTabId).forEach(([tabId, buffer]) => {
-      if (buffer.dirty && tabId.startsWith(prefix)) ids.push(tabId);
+  // 只订阅未保存的 tab id：订阅整张缓冲区表会让每次按键都重渲染文件树
+  const dirtyTabIds = useEditorBufferStore(useShallow((s) =>
+    Object.keys(s.buffersByTabId).filter((id) => s.buffersByTabId[id]?.dirty)));
+  const directories = useExplorerStore((s) => s.directoriesBySession[sessionId]);
+  const expandedDirs = useExplorerStore((s) => s.expandedDirsBySession[sessionId] ?? EMPTY_PATHS);
+  const selectedPath = useExplorerStore((s) => s.selectedPathBySession[sessionId] ?? null);
+  const reveal = useExplorerStore((s) => s.revealBySession[sessionId]);
+  const showIgnored = useExplorerStore((s) => s.showIgnored);
+  const { setSelectedPath, toggleDir, setExpandedDirs, setShowIgnored, releaseDirectories } = useExplorerStore.getState();
+
+  const [filter, setFilter] = useState("");
+  const [edit, setEdit] = useState<Edit | null>(null);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [dragged, setDragged] = useState<ExplorerEntry | null>(null);
+  const [dropDir, setDropDir] = useState<string | null>(null);
+  const treeRef = useRef<HTMLDivElement | null>(null);
+
+  const query = filter.trim().toLowerCase().replace(/\\/g, "/");
+  const filtering = query.length > 0;
+  const fileIndex = useFileIndexStore();
+  const expandedSet = useMemo(() => new Set(expandedDirs), [expandedDirs]);
+  const { rows, filterTruncated } = useMemo(() => {
+    if (!filtering) {
+      return { rows: withEditRow(buildExplorerRows(directories, expandedSet, showIgnored), edit), filterTruncated: false };
+    }
+    const matches = fileIndex.paths.filter((path) => path.toLowerCase().includes(query));
+    return {
+      rows: withEditRow(buildFilterRows(matches.slice(0, MAX_FILTER_RESULTS)), edit),
+      filterTruncated: matches.length > MAX_FILTER_RESULTS || fileIndex.truncated,
+    };
+  }, [directories, edit, expandedSet, fileIndex.paths, fileIndex.truncated, filtering, query, showIgnored]);
+
+  const { containerRef, start, end, totalHeight, scrollToRow, isRowVisible } = useVirtualRows(rows.length, ROW_HEIGHT);
+  const selectedIndex = useMemo(
+    () => rows.findIndex((row) => row.type === "entry" && row.entry.path === selectedPath),
+    [rows, selectedPath],
+  );
+  const selectedRow = rows[selectedIndex];
+  const selectedEntry = selectedRow?.type === "entry" ? selectedRow.entry : null;
+
+  // 目录内容只在文件树显示期间保留；展开与选中状态不受影响
+  useEffect(() => () => releaseDirectories(sessionId), [releaseDirectories, sessionId]);
+
+  useEffect(() => {
+    const cached = useExplorerStore.getState().directoriesBySession[sessionId];
+    visibleDirectories(expandedDirs).forEach((dir) => {
+      if (!cached?.[dir]) void loadDirectory(sessionId, dir);
     });
-    return ids;
-  }));
-  const dirtyTabIdSet = useMemo(() => new Set(dirtyTabIds), [dirtyTabIds]);
-
-  // 按切片订阅 explorer store，视图模型在这些切片上做 memo：
-  // 其他 session 的目录变动、touched 标记等都不会再触发全量重算。
-  const toggleDir = useExplorerStore((s) => s.toggleDir);
-  const expandedDirs = useExplorerStore(useShallow((s) => s.expandedDirsBySession[session.id] ?? EMPTY_PATHS));
-  const selectedPath = useExplorerStore((s) => s.selectedPathBySession[session.id] ?? null);
-  const selectedRevealMode = useExplorerStore((s) => s.selectModeBySession[session.id] ?? true);
-  const directoryGraph = useExplorerStore(useShallow((s) => ({
-    childrenBySessionPath: s.childrenBySessionPath,
-    loadingBySessionPath: s.loadingBySessionPath,
-    errorBySessionPath: s.errorBySessionPath,
-    nodesBySessionPath: s.nodesBySessionPath,
-    childPathsBySessionDir: s.childPathsBySessionDir,
-  })));
-  const touchedPaths = useExplorerStore(useShallow((s) => s.touchedPathsBySession[session.id] ?? EMPTY_PATHS));
-
-  const explorerView = useMemo(() => selectExplorerViewModel({
-    ...directoryGraph,
-    expandedDirsBySession: { [session.id]: expandedDirs },
-    selectedPathBySession: { [session.id]: selectedPath },
-    selectModeBySession: { [session.id]: selectedRevealMode },
-  }, session.id), [directoryGraph, expandedDirs, selectedPath, selectedRevealMode, session.id]);
-
-  const { rootLoading, rootError, hasRootSnapshot, rowCount, rowIndexByPath, visiblePathSet, visibleRows } = explorerView;
-  const expandedDirSet = useMemo(() => new Set(expandedDirs), [expandedDirs]);
-  const touchedPathSet = useMemo(() => new Set(touchedPaths), [touchedPaths]);
-  const treeScrollRef = useRef<HTMLDivElement | null>(null);
-  const rowActiveBackground = theme === "dark" ? "rgba(255,255,255,0.05)" : "rgba(0,122,255,0.10)";
-  const rowHoverBackground = "var(--ci-list-hover-bg)";
-  const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
-
-  const handleHoverEnter = useCallback((key: string) => setHoveredNodeKey(key), []);
-  const handleHoverLeave = useCallback((key: string) => {
-    setHoveredNodeKey((current) => (current === key ? null : current));
-  }, []);
-
-  const handleToggleDir = useCallback((path: string) => {
-    const wasOpen = (useExplorerStore.getState().expandedDirsBySession[session.id] ?? EMPTY_PATHS).includes(path);
-    toggleDir(session.id, path);
-    if (!wasOpen && !useExplorerStore.getState().childrenBySessionPath[`${session.id}:${path}`]) {
-      void loadDirectory(session.id, path);
-    }
-  }, [session.id, toggleDir]);
-
-  const handleOpenFile = useCallback((path: string, preview: boolean) => {
-    openFile(session.id, path, preview, true, "explorer");
-  }, [session.id]);
+  }, [directories, expandedDirs, sessionId]);
 
   useEffect(() => {
-    const explorerState = useExplorerStore.getState();
-    if (!hasExplorerDirectorySnapshot(explorerState, session.id, "") && !getExplorerDirectoryLoading(explorerState, session.id, "") && !getExplorerDirectoryError(explorerState, session.id, "")) {
-      void loadDirectory(session.id, "");
-    }
-  }, [session.id]);
+    if (filtering) void refreshFileIndex(sessionId);
+  }, [filtering, sessionId]);
 
+  const handledRevealRef = useRef<unknown>(null);
   useEffect(() => {
-    const explorerState = useExplorerStore.getState();
-    expandedDirs.forEach((dir) => {
-      if (!hasExplorerDirectorySnapshot(explorerState, session.id, dir) && !getExplorerDirectoryLoading(explorerState, session.id, dir) && !getExplorerDirectoryError(explorerState, session.id, dir)) {
-        void loadDirectory(session.id, dir);
+    if (!reveal || handledRevealRef.current === reveal) return;
+    const index = rows.findIndex((row) => row.type === "entry" && row.entry.path === reveal.path);
+    // 祖先目录可能还在加载，等它出现再滚动
+    if (index === -1) return;
+    handledRevealRef.current = reveal;
+    if (reveal.force || !isRowVisible(index)) scrollToRow(index, true);
+  }, [reveal, rows, isRowVisible, scrollToRow]);
+
+  const createIndex = edit?.type === "create" ? rows.findIndex((row) => row.type === "create") : -1;
+  useEffect(() => {
+    if (createIndex !== -1) scrollToRow(createIndex);
+  }, [createIndex, scrollToRow]);
+
+  /// 执行会改动磁盘的操作；失败时显示原因并返回 false
+  const run = async (action: () => Promise<unknown>) => {
+    setNotice(null);
+    try {
+      await action();
+      onRefreshDiff(sessionId);
+      return true;
+    } catch (error) {
+      setNotice(describeFileError(error));
+      return false;
+    }
+  };
+
+  const copy = (action: () => Promise<unknown>) => {
+    action().catch((error) => setNotice(describeFileError(error)));
+  };
+
+  const startCreate = (dir: string, directory: boolean) => {
+    if (dir && !expandedSet.has(dir)) toggleDir(sessionId, dir);
+    setFilter("");
+    setEdit({ type: "create", dir, directory });
+  };
+
+  const finishEdit = () => {
+    setEdit(null);
+    treeRef.current?.focus();
+  };
+
+  const submitCreate = async (dir: string, directory: boolean, name: string) => {
+    const path = joinPath(dir, name.replace(/\\/g, "/"));
+    if (!(await run(() => createEntry(sessionId, path, directory)))) return false;
+    finishEdit();
+    if (directory) setSelectedPath(sessionId, path);
+    else openFile(sessionId, path, false, true, "command");
+    return true;
+  };
+
+  const submitRename = async (entry: ExplorerEntry, name: string) => {
+    if (/[\\/]/.test(name)) {
+      setNotice(describeFileError({ code: "invalid-name", message: name }));
+      return false;
+    }
+    const target = joinPath(parentPathOf(entry.path), name);
+    if (!(await run(() => renameEntry(sessionId, entry.path, target)))) return false;
+    finishEdit();
+    return true;
+  };
+
+  const remove = async (entry: ExplorerEntry) => {
+    const choice = await askChoice({
+      title: t("explorer.deleteTitle", { name: entry.name }),
+      message: t(entry.kind === "dir" ? "explorer.deleteFolderMessage" : "explorer.deleteFileMessage"),
+      choices: [
+        { id: "delete", label: t("explorer.delete"), tone: "danger" },
+        { id: "cancel", label: t("common.cancel") },
+      ],
+    });
+    if (choice === "delete") await run(() => trashEntry(sessionId, entry.path));
+  };
+
+  const move = async (entry: ExplorerEntry, dir: string) => {
+    if (parentPathOf(entry.path) === dir || dir === entry.path || dir.startsWith(`${entry.path}/`)) return;
+    const choice = await askChoice({
+      title: t("explorer.moveTitle", { name: entry.name }),
+      message: t("explorer.moveMessage", { target: dir || t("explorer.rootFolder") }),
+      choices: [
+        { id: "move", label: t("explorer.move"), tone: "primary" },
+        { id: "cancel", label: t("common.cancel") },
+      ],
+    });
+    if (choice === "move") await run(() => renameEntry(sessionId, entry.path, joinPath(dir, entry.name)));
+  };
+
+  const openMenu = (x: number, y: number, entry: ExplorerEntry | null) => {
+    const path = entry?.path ?? "";
+    const dir = !entry ? "" : entry.kind === "dir" ? entry.path : parentPathOf(entry.path);
+    const items: ContextMenuItem[] = [];
+    if (entry?.kind === "file") {
+      items.push({ label: t("explorer.open"), onSelect: () => openFile(sessionId, path, false) }, "separator");
+    }
+    items.push(
+      { label: t("explorer.newFile"), onSelect: () => startCreate(dir, false) },
+      { label: t("explorer.newFolder"), onSelect: () => startCreate(dir, true) },
+      { label: t("explorer.searchInFolder"), onSelect: () => showExplorerSearch(sessionId, dir) },
+      "separator",
+      { label: t("explorer.copyPath"), onSelect: () => copy(() => copyAbsolutePath(sessionId, path)) },
+    );
+    if (entry) {
+      items.push({ label: t("explorer.copyRelativePath"), onSelect: () => copy(() => navigator.clipboard.writeText(path)) });
+    }
+    items.push({ label: t("explorer.revealInFileManager"), onSelect: () => copy(() => revealInFileManager(sessionId, path)) });
+    if (entry) {
+      items.push(
+        "separator",
+        { label: t("explorer.rename"), shortcut: "F2", onSelect: () => setEdit({ type: "rename", entry }) },
+        { label: t("explorer.delete"), shortcut: "Del", danger: true, onSelect: () => void remove(entry) },
+      );
+    }
+    setMenu({ x, y, items });
+  };
+
+  const toggle = (entry: ExplorerEntry) => {
+    if (!filtering) toggleDir(sessionId, entry.path);
+  };
+
+  const actions: ExplorerRowActions = {
+    activate: (entry) => {
+      treeRef.current?.focus();
+      if (entry.kind === "dir") {
+        setSelectedPath(sessionId, entry.path, false);
+        toggle(entry);
+      } else {
+        openFile(sessionId, entry.path, true);
       }
-    });
-  }, [expandedDirs, session.id]);
+    },
+    pin: (entry) => {
+      if (entry.kind === "file") openFile(sessionId, entry.path, false);
+    },
+    openMenu: (event, entry) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setSelectedPath(sessionId, entry.path, false);
+      openMenu(event.clientX, event.clientY, entry);
+    },
+  };
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
 
-  const statusByPath = useMemo(() => {
-    const map = new Map<string, FileStatusKind>();
-    scmSnapshot.forEach((file) => {
-      map.set(file.path, file.type === "added" ? "added" : file.type === "deleted" ? "deleted" : "modified");
-    });
-    scmGroups.conflicts.forEach((entry) => map.set(entry.path, "conflicted"));
-    scmGroups.staged.forEach((entry) => map.set(entry.path, entry.kind));
-    scmGroups.unstaged.forEach((entry) => map.set(entry.path, entry.kind));
-    scmGroups.untracked.forEach((entry) => map.set(entry.path, "untracked"));
-    return map;
-  }, [scmGroups.conflicts, scmGroups.staged, scmGroups.unstaged, scmGroups.untracked, scmSnapshot]);
+  const selectRow = (index: number, step: 1 | -1) => {
+    for (let next = Math.max(0, Math.min(rows.length - 1, index)); next >= 0 && next < rows.length; next += step) {
+      const row = rows[next];
+      if (row?.type !== "entry") continue;
+      setSelectedPath(sessionId, row.entry.path, false);
+      scrollToRow(next);
+      return;
+    }
+  };
 
-  const workingTreeCount = scmGroups.conflicts.length + scmGroups.staged.length + scmGroups.unstaged.length + scmGroups.untracked.length;
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey || event.altKey) return;
+    const page = Math.max(1, Math.floor((containerRef.current?.clientHeight ?? 0) / ROW_HEIGHT) - 1);
+    const isOpen = selectedEntry?.kind === "dir" && (filtering || expandedSet.has(selectedEntry.path));
+    const key = isRtl && event.key === "ArrowLeft" ? "ArrowRight" : isRtl && event.key === "ArrowRight" ? "ArrowLeft" : event.key;
+    switch (key) {
+      case "ArrowDown": selectRow(selectedIndex + 1, 1); break;
+      case "ArrowUp": selectRow(selectedIndex === -1 ? rows.length - 1 : selectedIndex - 1, -1); break;
+      case "PageDown": selectRow(selectedIndex + page, -1); break;
+      case "PageUp": selectRow(selectedIndex - page, 1); break;
+      case "Home": selectRow(0, 1); break;
+      case "End": selectRow(rows.length - 1, -1); break;
+      case "ArrowRight":
+        if (selectedEntry?.kind !== "dir") break;
+        if (isOpen) selectRow(selectedIndex + 1, 1);
+        else toggle(selectedEntry);
+        break;
+      case "ArrowLeft":
+        if (selectedEntry && isOpen && !filtering) toggle(selectedEntry);
+        else if (selectedRow?.type === "entry" && selectedRow.parentPath) {
+          selectRow(rows.findIndex((row) => row.type === "entry" && row.entry.path === selectedRow.parentPath), 1);
+        }
+        break;
+      case "Enter":
+      case " ":
+        if (selectedEntry?.kind === "dir") toggle(selectedEntry);
+        else if (selectedEntry) openFile(sessionId, selectedEntry.path, key === " ");
+        break;
+      case "F2":
+        if (selectedEntry) setEdit({ type: "rename", entry: selectedEntry });
+        break;
+      case "Delete":
+        if (selectedEntry) void remove(selectedEntry);
+        break;
+      case "ContextMenu":
+      case "F10": {
+        if (key === "F10" && !event.shiftKey) return;
+        const bounds = (selectedEntry && document.getElementById(rowId(selectedEntry.path)) || event.currentTarget).getBoundingClientRect();
+        openMenu(bounds.left + 24, bounds.top + ROW_HEIGHT, selectedEntry);
+        break;
+      }
+      default: return;
+    }
+    event.preventDefault();
+  };
 
-  useEffect(() => {
-    if (!selectedPath) return;
-    if (selectedRevealMode === false || selectedRevealMode === "focusNoScroll") return;
-    if (!visiblePathSet.has(selectedPath)) return;
-    const container = treeScrollRef.current;
-    if (!container) return;
-    const selectedIndex = rowIndexByPath[selectedPath];
-    if (selectedIndex == null) return;
-    const rowElement = container.querySelector<HTMLElement>(`[data-row-index="${selectedIndex}"]`);
-    if (!rowElement) return;
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
+  const hoverTimerRef = useRef<number | undefined>(undefined);
+  const stopHoverTimer = useCallback(() => window.clearTimeout(hoverTimerRef.current), []);
+  useEffect(() => stopHoverTimer, [stopHoverTimer]);
 
-    const rowTop = rowElement.offsetTop;
-    const rowBottom = rowTop + rowElement.offsetHeight;
-    const viewportTop = container.scrollTop;
-    const viewportBottom = viewportTop + container.clientHeight;
-    const fullyVisible = rowTop >= viewportTop && rowBottom <= viewportBottom;
-    if (fullyVisible && selectedRevealMode !== "force") return;
+  const handleDragOver = (event: DragOverEvent) => {
+    const dir = (event.over?.data.current as { dir?: string } | undefined)?.dir ?? null;
+    if (dir === dropDir) return;
+    setDropDir(dir);
+    stopHoverTimer();
+    if (dir && !filtering && !expandedSet.has(dir)) {
+      hoverTimerRef.current = window.setTimeout(() => toggleDir(sessionId, dir), EXPAND_ON_HOVER_DELAY);
+    }
+  };
+  const endDrag = () => {
+    stopHoverTimer();
+    setDragged(null);
+    setDropDir(null);
+  };
+  const handleDragEnd = (event: DragEndEvent) => {
+    const dir = (event.over?.data.current as { dir?: string } | undefined)?.dir;
+    const entry = dragged;
+    endDrag();
+    if (entry && dir !== undefined) void move(entry, dir);
+  };
 
-    const nextScrollTop = Math.max(0, rowTop - Math.max(0, container.clientHeight * 0.5 - rowElement.offsetHeight * 0.5));
-    container.scrollTo({ top: nextScrollTop, behavior: "smooth" });
-  }, [selectedPath, selectedRevealMode, rowIndexByPath, visiblePathSet]);
+  const createDir = !selectedEntry ? "" : selectedEntry.kind === "dir" ? selectedEntry.path : parentPathOf(selectedEntry.path);
+  const root = directories?.[""];
+  const placeholder = rows.length > 0
+    ? null
+    : filtering
+    ? fileIndex.error ?? (fileIndex.loading ? t("common.loading") : t("explorer.noMatches"))
+    : root?.entries
+    ? t("explorer.emptyDirectory")
+    : t("explorer.loadingProjectFiles");
+
+  const toolButton = (label: string, icon: React.ReactNode, onClick: () => void, pressed?: boolean) => (
+    <button type="button" className="ci-tool-button" title={label} aria-label={label} aria-pressed={pressed} onClick={onClick}>{icon}</button>
+  );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, background: "transparent" }}>
-      <div style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "flex-end",
-        gap: 6,
-        padding: "6px 10px",
-        borderBottom: "1px solid var(--ci-toolbar-border)",
-      }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <button
-            onClick={() => onRefreshDiff(session.id, { reloadExplorer: true })}
-            style={{ background: "none", border: "none", color: rootLoading ? "var(--ci-text)" : "var(--ci-text-dim)", cursor: "pointer", padding: 2, width: 18, height: 18, display: "flex", alignItems: "center", justifyContent: "center", opacity: rootLoading ? 1 : 0.85 }}
-            title={t("explorer.refreshChanges")}
-          >
-            <RefreshCw size={13} strokeWidth={1.8} />
-          </button>
-          <button
-            onClick={resetWorkbenchMode}
-            style={{ background: "none", border: "none", color: "var(--ci-text-dim)", cursor: "pointer", padding: 2, width: 18, height: 18, display: "flex", alignItems: "center", justifyContent: "center" }}
-            title={t("explorer.backToSession")}
-          >
-            <ChevronLeftGlyph />
-          </button>
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <div role="toolbar" aria-label={t("explorer.files")} style={{ display: "flex", alignItems: "center", gap: 2, padding: "5px 8px" }}>
+        {toolButton(t("explorer.newFile"), <FilePlus size={13} />, () => startCreate(createDir, false))}
+        {toolButton(t("explorer.newFolder"), <FolderPlus size={13} />, () => startCreate(createDir, true))}
+        {toolButton(t("explorer.refreshChanges"), <RefreshCw size={13} />, () => {
+          onRefreshDiff(sessionId, { reloadExplorer: true });
+          if (filtering) void refreshFileIndex(sessionId);
+        })}
+        {toolButton(t("explorer.collapseAll"), <ChevronsDownUp size={13} />, () => setExpandedDirs(sessionId, []))}
+        {toolButton(t("explorer.showIgnored"), showIgnored ? <Eye size={13} /> : <EyeOff size={13} />, () => setShowIgnored(!showIgnored), showIgnored)}
+        <span style={{ flex: 1 }} />
+        {toolButton(`${t("explorer.searchInFiles")} (Ctrl+Shift+F)`, <Search size={13} />, () => showExplorerSearch(sessionId))}
+      </div>
+      <div style={{ position: "relative", padding: "0 8px 6px", borderBottom: "1px solid var(--ci-toolbar-border)" }}>
+        <input
+          className="ci-text-input"
+          value={filter}
+          placeholder={t("explorer.filterPlaceholder")}
+          aria-label={t("explorer.filterPlaceholder")}
+          spellCheck={false}
+          onChange={(event) => {
+            setEdit(null);
+            setFilter(event.target.value);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setFilter("");
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              treeRef.current?.focus();
+              selectRow(0, 1);
+            }
+          }}
+        />
       </div>
 
-      <div style={{ padding: "8px 0 10px", borderBottom: "1px solid var(--ci-toolbar-border)" }}>
-        <div style={{ padding: "0 12px 6px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ fontSize: 10, color: "var(--ci-text-dim)", fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase" }}>
-            {t("explorer.sourceControl")}
-          </div>
-          <button
-            onClick={() => showScm(session.id)}
-            style={{
-              background: "none",
-              border: "none",
-              color: "var(--ci-text-dim)",
-              padding: 0,
-              fontSize: 10,
-              cursor: "pointer",
-              textTransform: "uppercase",
-              letterSpacing: "0.04em",
+      {(notice || filterTruncated) && (
+        <div role={notice ? "alert" : "status"} style={{ display: "flex", alignItems: "flex-start", gap: 6, padding: "6px 10px", borderBottom: "1px solid var(--ci-toolbar-border)", fontSize: 11, lineHeight: 1.5, color: notice ? "var(--ci-deleted-text)" : "var(--ci-text-dim)" }}>
+          <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{notice ?? t("explorer.resultsTruncated")}</span>
+          {notice && toolButton(t("common.close"), <X size={12} />, () => setNotice(null))}
+        </div>
+      )}
+
+      <DndContext
+        sensors={sensors}
+        collisionDetection={pointerWithin}
+        onDragStart={(event) => setDragged((event.active.data.current as { entry: ExplorerEntry }).entry)}
+        onDragOver={handleDragOver}
+        onDragEnd={handleDragEnd}
+        onDragCancel={endDrag}
+      >
+        <RootDropArea>
+          <div
+            ref={(element) => {
+              treeRef.current = element;
+              containerRef.current = element;
             }}
+            role="tree"
+            aria-label={t("explorer.files")}
+            aria-activedescendant={selectedEntry && selectedIndex >= start && selectedIndex < end ? rowId(selectedEntry.path) : undefined}
+            tabIndex={0}
+            className="ci-tree"
+            onKeyDown={handleKeyDown}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              openMenu(event.clientX, event.clientY, null);
+            }}
+            style={{ flex: 1, minHeight: 0, overflowY: "auto", boxShadow: dropDir === "" ? "inset 0 0 0 1px var(--ci-accent-bdr)" : undefined }}
           >
-            {t("explorer.open")}
-          </button>
-        </div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, padding: "0 12px", fontSize: 10, color: "var(--ci-text-dim)" }}>
-          <span>{t("explorer.changes", { count: workingTreeCount })}</span>
-          {scmGroups.conflicts.length > 0 && <span style={{ color: "var(--ci-red)", fontWeight: 700 }}>{t("explorer.conflicts", { count: scmGroups.conflicts.length })}</span>}
-          {scmGroups.staged.length > 0 && <span style={{ color: "var(--ci-green-dark)", fontWeight: 700 }}>{t("explorer.staged", { count: scmGroups.staged.length })}</span>}
-          {scmGroups.unstaged.length > 0 && <span style={{ color: "var(--ci-yellow-dark)", fontWeight: 700 }}>{t("explorer.unstaged", { count: scmGroups.unstaged.length })}</span>}
-          {scmGroups.untracked.length > 0 && <span style={{ color: "var(--ci-green)", fontWeight: 700 }}>{t("explorer.untracked", { count: scmGroups.untracked.length })}</span>}
-        </div>
-      </div>
+            {placeholder && <div style={{ padding: "16px 12px", fontSize: 12, color: "var(--ci-text-dim)", lineHeight: 1.7 }}>{placeholder}</div>}
+            <div role="presentation" style={{ position: "relative", height: totalHeight }}>
+              {rows.slice(start, end).map((row, offset) => {
+                const top = (start + offset) * ROW_HEIGHT;
+                if (row.type === "message") {
+                  const text = row.message === "error" ? row.detail : t("explorer.folderTruncated");
+                  return (
+                    <div key={row.key} title={text} style={{ position: "absolute", insetInline: 0, top, height: ROW_HEIGHT, lineHeight: `${ROW_HEIGHT}px`, boxSizing: "border-box", paddingInlineStart: rowIndent(row.depth) + 17, paddingInlineEnd: 8, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 10, color: row.message === "error" ? "var(--ci-deleted-text)" : "var(--ci-text-dim)" }}>
+                      {text}
+                    </div>
+                  );
+                }
+                if (row.type === "create") {
+                  return (
+                    <ExplorerNameInput
+                      key={`${row.key}:${row.dir}:${row.directory}`}
+                      top={top}
+                      depth={row.depth}
+                      directory={row.directory}
+                      initialName=""
+                      label={t(row.directory ? "explorer.newFolder" : "explorer.newFile")}
+                      onSubmit={(name) => submitCreate(row.dir, row.directory, name)}
+                      onCancel={finishEdit}
+                    />
+                  );
+                }
+                const { entry } = row;
+                if (edit?.type === "rename" && edit.entry.path === entry.path) {
+                  return (
+                    <ExplorerNameInput
+                      key={`rename:${row.key}`}
+                      top={top}
+                      depth={row.depth}
+                      directory={entry.kind === "dir"}
+                      initialName={entry.name}
+                      label={t("explorer.rename")}
+                      onSubmit={(name) => submitRename(entry, name)}
+                      onCancel={finishEdit}
+                    />
+                  );
+                }
+                return (
+                  <ExplorerEntryRow
+                    key={row.key}
+                    row={row}
+                    top={top}
+                    isOpen={entry.kind === "dir" && (filtering || expandedSet.has(entry.path))}
+                    isSelected={selectedPath === entry.path}
+                    isDirty={entry.kind === "file" && dirtyTabIds.includes(buildTabId(sessionId, entry.path, "code"))}
+                    isDropTarget={!!dropDir && dropDir === entry.path}
+                    status={statusOf(entry.path)}
+                    actionsRef={actionsRef}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </RootDropArea>
+        <DragOverlay dropAnimation={null}>
+          {dragged && (
+            <span style={{ padding: "3px 8px", borderRadius: 6, border: "1px solid var(--ci-accent-bdr)", background: "var(--ci-overlay-bg)", color: "var(--ci-text)", fontSize: 11, whiteSpace: "nowrap" }}>
+              {dragged.name}
+            </span>
+          )}
+        </DragOverlay>
+      </DndContext>
 
-      <div style={{ padding: "8px 12px 6px", fontSize: 10, color: "var(--ci-text-dim)", fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase" }}>
-        {t("explorer.files")}
-      </div>
-
-      <div ref={treeScrollRef} style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "0 0 10px" }}>
-        {rootLoading && !hasRootSnapshot ? (
-          <div style={{ padding: "18px 12px", fontSize: 12, color: "var(--ci-text-dim)", lineHeight: 1.7 }}>
-            {t("explorer.loadingProjectFiles")}
-          </div>
-        ) : rootError ? (
-          <div style={{ padding: "18px 12px", fontSize: 12, color: "var(--ci-deleted-text)", lineHeight: 1.7 }}>
-            {rootError}
-          </div>
-        ) : rowCount === 0 ? (
-          <div style={{ padding: "18px 12px", fontSize: 12, color: "var(--ci-text-dim)", lineHeight: 1.7 }}>
-            {t("explorer.emptyDirectory")}
-          </div>
-        ) : visibleRows.map((node) => (
-          <ExplorerRow
-            key={node.key}
-            node={node}
-            isOpen={node.type === "dir" && expandedDirSet.has(node.path)}
-            isSelected={node.type === "file" && selectedPath === node.path}
-            isHovered={hoveredNodeKey === node.key}
-            isTouched={touchedPathSet.has(node.path)}
-            isDirty={node.type === "file" && dirtyTabIdSet.has(`code:${session.id}:${node.path}`)}
-            statusKind={node.type === "file" ? statusByPath.get(node.path) ?? null : null}
-            activeBackground={rowActiveBackground}
-            hoverBackground={rowHoverBackground}
-            onToggleDir={handleToggleDir}
-            onOpenFile={handleOpenFile}
-            onHoverEnter={handleHoverEnter}
-            onHoverLeave={handleHoverLeave}
-          />
-        ))}
-      </div>
+      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
     </div>
   );
-}
-
-function ChevronLeftGlyph() {
-  return <span style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 12, height: 12, fontSize: 12 }}>←</span>;
 }

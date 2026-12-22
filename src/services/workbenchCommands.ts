@@ -21,6 +21,12 @@ export function showScm(sessionId: string) {
   useWorkbenchStore.getState().showScm(sessionId);
 }
 
+export function showExplorerSearch(sessionId: string, dir = "") {
+  useSessionStore.getState().setActiveSession(sessionId);
+  useSessionStore.getState().setExpandedSession(sessionId);
+  useWorkbenchStore.getState().showExplorerSearch(sessionId, dir);
+}
+
 export function resetWorkbenchMode() {
   useWorkbenchStore.getState().resetWorkbenchMode();
 }

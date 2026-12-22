@@ -34,6 +34,8 @@ import { useWorkbenchStore } from "./store/workbenchStore";
 import { useScmStore } from "./store/scmStore";
 import { useExplorerStore, type ExplorerEntry } from "./store/explorerStore";
 import { useEditorStore } from "./store/editorStore";
+import { emitWatchBatch } from "./services/watchEvents";
+import { EditorOverlays } from "./components/editor/EditorOverlays";
 import { useShallow } from "zustand/react/shallow";
 
 const spring = { type: "spring" as const, stiffness: 320, damping: 28, mass: 1 };
@@ -332,7 +334,7 @@ export default function App() {
         closeSettings();
         return;
       }
-      if (escapeShouldStayInPlace(e.target)) return;
+      if (e.defaultPrevented || escapeShouldStayInPlace(e.target)) return;
       if (sidebarSection !== "sessions") useWorkbenchStore.getState().resetWorkbenchMode();
     };
     window.addEventListener("keydown", handler);
@@ -443,7 +445,8 @@ export default function App() {
       "scm-refresh-requested",
       ({ payload }) => {
         const eventType = payload.event_type ?? "batch";
-        const graphPatched = useExplorerStore.getState().applyWatcherEvent(payload.session_id, {
+        emitWatchBatch(payload.session_id, payload.paths ?? []);
+        useExplorerStore.getState().applyWatcherEvent(payload.session_id, {
           eventType,
           paths: payload.paths ?? [],
           pathKinds: payload.path_kinds,
@@ -457,7 +460,7 @@ export default function App() {
           return;
         }
 
-        if (!graphPatched && shouldRefreshScmOnly) {
+        if (shouldRefreshScmOnly) {
           refreshSessionDiff(payload.session_id);
         }
       }
@@ -560,6 +563,7 @@ export default function App() {
         background: "transparent",
       }}>
         {import.meta.env.DEV && <DevErrorOverlay />}
+        <EditorOverlays session={workbenchSession} />
         <motion.div
           transition={spring}
           style={{

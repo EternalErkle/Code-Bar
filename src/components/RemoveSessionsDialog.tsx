@@ -15,6 +15,7 @@ import {
   type RemovalFailure,
   type RemovalPreflight,
 } from "../services/sessionLifecycle";
+import { getDirtyEditorCount } from "../services/editorCommands";
 import { LifecycleErrorText } from "./LifecycleErrorText";
 
 const textStyle: CSSProperties = { margin: 0, fontSize: 12, lineHeight: 1.6, color: "var(--ci-text-muted)" };
@@ -77,6 +78,7 @@ export function RemoveSessionsDialog({
   const effectiveChoice = canDelete ? choice : "keep";
   const total = (key: keyof RemovalPreflight["work"]) =>
     (preflight ?? []).reduce((sum, entry) => sum + entry.work[key], 0);
+  const unsavedCount = getDirtyEditorCount(removedIds);
   const activeCount = remaining.filter((session) => session.status === "running" || session.status === "waiting").length;
 
   const choices: { value: RemovalChoice; detail: string; destroysWork: boolean }[] = [
@@ -176,6 +178,12 @@ export function RemoveSessionsDialog({
         {activeCount > 0 && (
           <p style={{ ...textStyle, color: "var(--ci-yellow-dark)" }}>
             {t("isolation.remove.activeSessions", { sessions: activeCount })}
+          </p>
+        )}
+
+        {unsavedCount > 0 && (
+          <p style={{ ...textStyle, color: "var(--ci-yellow-dark)" }}>
+            {t("isolation.remove.unsavedEdits", { files: unsavedCount })}
           </p>
         )}
 

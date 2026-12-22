@@ -7,6 +7,7 @@ import { ensureI18n } from "./i18n/config";
 import { resolveEffectiveLocale } from "./i18n/locale";
 import { bootstrapPersistState } from "./store/persistStorage";
 import { IS_MACOS } from "./services/platform";
+import { startEditorServices } from "./services/editorLifecycle";
 import { useSessionStore } from "./store/sessionStore";
 import { useSettingsStore } from "./store/settingsStore";
 import { useWorkspaceStore } from "./store/workspaceStore";
@@ -24,6 +25,7 @@ async function main() {
   await useSessionStore.persist.rehydrate();
   const locale = resolveEffectiveLocale(useSettingsStore.getState().settings.locale);
   await ensureI18n(locale);
+  startEditorServices();
 
   root.render(
     <React.StrictMode>

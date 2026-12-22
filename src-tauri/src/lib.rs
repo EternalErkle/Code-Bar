@@ -15,6 +15,7 @@ mod quit;
 mod runtime_scope;
 mod session_files;
 mod session_lifecycle;
+mod session_search;
 mod state;
 mod tray;
 mod ui_state;
@@ -186,6 +187,15 @@ pub fn run() {
             session_files::read_session_file,
             session_files::write_session_file,
             session_files::list_session_directory,
+            session_files::read_session_image,
+            session_files::stat_session_files,
+            session_files::create_session_entry,
+            session_files::rename_session_entry,
+            session_files::trash_session_entry,
+            session_files::locate_session_entry,
+            session_search::list_session_files,
+            session_search::search_session_files,
+            session_search::cancel_session_search,
             // Git 分支管理
             git::branch::git_current_branch,
             git::branch::git_branch_create,

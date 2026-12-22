@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { mirroredPersistStorage } from "./persistStorage";
+import type { SessionIsolation } from "./sessionStore";
 
 export const WORKSPACE_COLORS = [
   { id: "blue",   hex: "#3b82f6", label: "蓝" },
@@ -26,6 +27,9 @@ export interface Workspace {
   color: WorkspaceColorId;
   createdAt: number;
   order: number;
+  /// 新建 session 时预选的隔离方式与基础分支
+  defaultIsolation?: Exclude<SessionIsolation, "existing">;
+  defaultBaseBranch?: string;
 }
 
 interface WorkspaceStore {
@@ -35,14 +39,14 @@ interface WorkspaceStore {
   removeWorkspace: (id: string) => void;
   setActiveWorkspace: (id: string) => void;
   bringToFront: (id: string) => void;
-  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color">>) => void;
+  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch">>) => void;
 }
 
 let _wid = Date.now();
 function makeId() { return String(_wid++); }
 
 export function pathBasename(p: string): string {
-  return p.replace(/\/$/, "").split("/").pop() || p;
+  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 }
 
 const COLOR_CYCLE: WorkspaceColorId[] = ["blue", "green", "purple", "orange", "red", "yellow"];
@@ -109,6 +113,13 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
     {
       name: "code-bar-workspaces",
       storage: createJSONStorage(() => mirroredPersistStorage),
+      onRehydrateStorage: () => (state) => {
+        if (!state) return;
+        // 旧版本在 Windows 上把整条路径当成了默认名称
+        state.workspaces = state.workspaces.map((w) =>
+          w.name === w.path ? { ...w, name: pathBasename(w.path) } : w
+        );
+      },
     }
   )
 );

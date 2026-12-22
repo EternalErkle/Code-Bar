@@ -209,6 +209,8 @@ export interface Settings {
   splitWidgetPanelWidth: number;
   splitWidgetPanelCollapsed: boolean;
   splitWidgetCanvas: SplitWidgetCanvas;
+  /// 新 worktree 的父目录；空字符串表示自动选择
+  worktreeLocation: string;
 }
 
 const DEFAULT_RUNNER_PROFILE: RunnerProfile = {
@@ -270,6 +272,7 @@ const DEFAULT_SETTINGS: Settings = {
     items: createDefaultSplitWidgetItems(),
     filledSnapshot: null,
   },
+  worktreeLocation: "",
 };
 
 interface SettingsStore {
@@ -365,6 +368,7 @@ export const useSettingsStore = create<SettingsStore>()(
             splitWidgetPanelWidth: normalizeSplitWidgetPanelWidth(persistedSettings.splitWidgetPanelWidth),
             splitWidgetPanelCollapsed: persistedSettings.splitWidgetPanelCollapsed === true,
             splitWidgetCanvas: normalizeSplitWidgetCanvas(persistedSettings.splitWidgetCanvas),
+            worktreeLocation: typeof persistedSettings.worktreeLocation === "string" ? persistedSettings.worktreeLocation : "",
             runnerProfiles,
             runner: resolveRunnerConfig(
               persistedSettings.runner?.type ?? DEFAULT_SETTINGS.runner.type,

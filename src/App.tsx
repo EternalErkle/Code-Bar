@@ -7,6 +7,8 @@ import { setLiquidGlassEffect, GlassMaterialVariant } from "tauri-plugin-liquid-
 import { motion } from "framer-motion";
 import { WorkspaceStack } from "./components/WorkspaceStack";
 import { SessionList } from "./components/SessionList";
+import { StateNotices } from "./components/StateNotices";
+import { toRecoveryBinding } from "./services/sessionLifecycle";
 import { SplitWidgetPanel } from "./components/SplitWidgetPanel";
 import { SplitSwapProvider } from "./components/SplitSwapLayout";
 import { WorkbenchSidebar } from "./workbench/WorkbenchSidebar";
@@ -530,29 +532,16 @@ export default function App() {
       }));
       const knownIds = new Set(useSessionStore.getState().sessions.map((s) => s.id));
 
-      // 回填候选只会来自已经在 store 里的 session：恢复出来的 session 一定带
-      // providerSessionId，永远不满足候选条件，而恢复本身会跳过已存在的 id，
-      // 所以在调用前算候选和原来在恢复之后算是等价的。
-      const backfillCandidates = useSessionStore
-        .getState()
-        .sessions
-        .filter((session) => {
-          if (!session.worktreePath?.trim()) return false;
-          if (session.providerSessionId?.trim()) return false;
-          return session.runner.type === "claude-code" || session.runner.type === "codex";
-        })
-        .map((session) => ({
-          sessionId: session.id,
-          runnerType: session.runner.type,
-          worktreePath: session.worktreePath ?? null,
-          providerSessionId: session.providerSessionId ?? null,
-        }));
-
+      // 所有 session 的事实都写进恢复绑定；缺会话 ID 的由后端顺带回填。
       const bootstrap = await invoke<WorkspaceSessionBootstrap>("bootstrap_workspace_sessions", {
         workspaces: workspaceInputs,
         existingSessionIds: [...knownIds],
-        sessions: backfillCandidates,
-      }).catch(() => null);
+        sessions: useSessionStore.getState().sessions.map(toRecoveryBinding),
+        worktreeLocation: useSettingsStore.getState().settings.worktreeLocation || null,
+      }).catch((e) => {
+        console.warn("[ui-state] session bootstrap failed:", e);
+        return null;
+      });
 
       if (cancelled || !bootstrap) return;
 
@@ -804,6 +793,7 @@ export default function App() {
       zIndex: 1,
     }}>
       <div style={{ padding: "6px 18px 4px" }}>
+        <StateNotices />
         <WorkspaceStack />
       </div>
 

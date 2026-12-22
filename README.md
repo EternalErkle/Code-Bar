@@ -73,7 +73,7 @@ Code Bar gives each task its own session and git worktree so you can run paralle
 
 ### Step 1: Download the app
 
-- [Windows x64 MSI]()
+- [Windows x64 installer (.exe)](https://github.com/EternalErkle/Code-Bar/releases/download/windows-0.1.7-20261221/code-bar-windows-x64-setup.exe)
 
 ### Step 2: Install Claude Code or Codex
 

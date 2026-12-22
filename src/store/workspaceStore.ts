@@ -32,6 +32,8 @@ export interface Workspace {
   defaultBaseBranch?: string;
   /// Claude keeps its memory in the project folder instead of its own.
   projectMemory?: boolean;
+  /// Ids of the MCP servers that sessions start. Missing means all of them.
+  mcpServers?: string[];
 }
 
 interface WorkspaceStore {
@@ -41,7 +43,7 @@ interface WorkspaceStore {
   removeWorkspace: (id: string) => void;
   setActiveWorkspace: (id: string) => void;
   bringToFront: (id: string) => void;
-  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch" | "projectMemory">>) => void;
+  updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch" | "projectMemory" | "mcpServers">>) => void;
 }
 
 let _wid = Date.now();

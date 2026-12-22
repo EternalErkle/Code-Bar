@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { flushUiState } from "../store/persistStorage";
 import { useProjectStore } from "../store/projectStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
+import type { RunnerType } from "../store/settingsStore";
 
 /// `code` is translated under `projects.errors`, `detail` names the file or the OS error.
 export interface ProjectError {
@@ -118,6 +119,18 @@ export const findClaudeMemory = (projectId: string) =>
 /// Copies Claude's notes into the project and leaves the originals. Returns the number copied.
 export const copyClaudeMemory = (projectId: string) =>
   invoke<number>("copy_claude_memory", { projectId });
+
+/// Holds names only. Commands and environment values stay in the backend.
+export interface McpServer {
+  id: string;
+  name: string;
+  runner: RunnerType;
+  sources: ("user" | "local" | "repo" | "plugin" | "connector")[];
+  controllable: boolean;
+}
+
+export const listMcpServers = (projectId: string) =>
+  invoke<McpServer[]>("list_mcp_servers", { projectId });
 
 export const deleteProjectContext = (projectId: string) =>
   invoke<void>("delete_project_context", { projectId });

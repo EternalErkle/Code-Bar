@@ -249,6 +249,7 @@ pub fn run() {
             projects::delete_project_context,
             projects::find_claude_memory,
             projects::copy_claude_memory,
+            projects::list_mcp_servers,
         ]);
 
     let app = builder

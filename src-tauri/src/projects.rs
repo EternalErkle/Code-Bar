@@ -320,6 +320,8 @@ struct Project {
     path: String,
     extra_repos: Vec<String>,
     project_memory: bool,
+    /// Ids of the MCP servers to start, or `None` for all of them.
+    mcp_servers: Option<Vec<String>>,
     #[serde(skip)]
     sessions: Vec<SavedSession>,
 }
@@ -330,6 +332,7 @@ struct SavedSession {
     id: String,
     name: String,
     workspace_id: String,
+    workdir: String,
     repo_path: Option<String>,
     branch_name: Option<String>,
     first_task: String,
@@ -383,12 +386,14 @@ impl Project {
         std::iter::once(&self.path).chain(&self.extra_repos)
     }
 
+    fn session(&self, session_id: &str) -> Option<&SavedSession> {
+        self.sessions.iter().find(|session| session.id == session_id)
+    }
+
     /// Repositories of the project apart from the one the session works in.
     fn other_repos(&self, session_id: &str) -> Vec<&String> {
         let own = self
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
+            .session(session_id)
             .and_then(|session| session.repo_path.as_ref())
             .unwrap_or(&self.path);
         let own = normalize_expanded_path(own);
@@ -403,6 +408,7 @@ impl Project {
 /// Where the CLIs keep the user's own configuration. Only ever read.
 struct CliConfig {
     claude_dir: PathBuf,
+    claude_json: PathBuf,
     codex_dir: PathBuf,
 }
 
@@ -415,8 +421,15 @@ impl CliConfig {
                 .filter(|value| !value.trim().is_empty())
                 .map_or_else(|| home.join(fallback), |value| PathBuf::from(expand_path(value.trim())))
         };
+        let claude_dir = dir("CLAUDE_CONFIG_DIR", ".claude");
+        let claude_json = if claude_dir == home.join(".claude") {
+            home.join(".claude.json")
+        } else {
+            claude_dir.join(".claude.json")
+        };
         Ok(Self {
-            claude_dir: dir("CLAUDE_CONFIG_DIR", ".claude"),
+            claude_dir,
+            claude_json,
             codex_dir: dir("CODEX_HOME", ".codex"),
         })
     }
@@ -433,6 +446,200 @@ impl CliConfig {
             Err(e) => Err(io_error(&path, e)),
         }
     }
+}
+
+// ── MCP servers ───────────────────────────────────────────────────
+
+/// A configured MCP server. Only the name leaves the backend: commands, addresses, headers
+/// and environment values can hold secrets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServer {
+    /// `<runner>:<name>`, stored in the project's selection.
+    id: String,
+    name: String,
+    runner: &'static str,
+    sources: Vec<&'static str>,
+    controllable: bool,
+}
+
+/// Prefix of the names Claude gives to connectors of the user's claude.ai account.
+const CONNECTOR_PREFIX: &str = "claude.ai ";
+
+fn read_json(path: &Path) -> Result<Option<serde_json::Value>> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| error("damagedConfig", path.to_string_lossy())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(path, e)),
+    }
+}
+
+/// Names in `{ "mcpServers": { name: … } }`, or in the bare map plugins may use.
+fn server_names(config: &serde_json::Value) -> Vec<String> {
+    config
+        .get("mcpServers")
+        .unwrap_or(config)
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, server)| server.is_object())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn git_root(folder: &Path) -> &Path {
+    folder
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(folder)
+}
+
+/// A plugin declares servers in `.mcp.json` and in its manifest: inline, as a path, or as a
+/// list of either.
+fn plugin_servers(key: &str, install_dir: &Path) -> Vec<String> {
+    let read = |path: PathBuf| read_json(&path).ok().flatten();
+    let manifest = read(install_dir.join(".claude-plugin").join("plugin.json")).unwrap_or_default();
+    let plugin = manifest["name"]
+        .as_str()
+        .unwrap_or_else(|| key.split('@').next().unwrap_or(key));
+    let declared = match &manifest["mcpServers"] {
+        serde_json::Value::Array(entries) => entries.clone(),
+        serde_json::Value::Null => vec![],
+        entry => vec![entry.clone()],
+    };
+    declared
+        .into_iter()
+        .filter_map(|entry| match entry.as_str() {
+            Some(path) => read(install_dir.join(path)),
+            None => Some(entry),
+        })
+        .chain(read(install_dir.join(".mcp.json")))
+        .flat_map(|config| server_names(&config))
+        .map(|server| format!("plugin:{plugin}:{server}"))
+        .collect()
+}
+
+fn add_server(servers: &mut Vec<McpServer>, runner: &'static str, name: String, source: &'static str, controllable: bool) {
+    let id = format!("{runner}:{name}");
+    match servers.iter_mut().find(|server| server.id == id) {
+        Some(server) => {
+            server.controllable |= controllable;
+            if !server.sources.contains(&source) {
+                server.sources.push(source);
+            }
+        }
+        None => servers.push(McpServer {
+            id,
+            name,
+            runner,
+            sources: vec![source],
+            controllable,
+        }),
+    }
+}
+
+/// Every server the CLIs are known to start for the project. A broken file in a repository or
+/// plugin declares nothing, which is also how the CLI treats it.
+fn known_servers(config: &CliConfig, project: &Project, session_id: Option<&str>) -> Result<Vec<McpServer>> {
+    let session_folder = session_id
+        .and_then(|id| project.session(id))
+        .map(|session| &session.workdir)
+        .filter(|workdir| !workdir.is_empty());
+    let mut folders = Vec::new();
+    for folder in project.repos().chain(session_folder) {
+        let folder = PathBuf::from(expand_path(folder));
+        for dir in [git_root(&folder).to_path_buf(), folder] {
+            if !folders.contains(&dir) {
+                folders.push(dir);
+            }
+        }
+    }
+
+    let mut servers = Vec::new();
+    let claude = read_json(&config.claude_json)?.unwrap_or_default();
+    let mut add = |name: String, source| add_server(&mut servers, "claude-code", name, source, true);
+    for name in server_names(&serde_json::json!({ "mcpServers": claude["mcpServers"] })) {
+        add(name, "user");
+    }
+    let keys: Vec<String> = folders
+        .iter()
+        .map(|dir| normalize_expanded_path(&dir.to_string_lossy()))
+        .collect();
+    for (folder, settings) in claude["projects"].as_object().into_iter().flatten() {
+        if keys.contains(&normalize_expanded_path(folder)) {
+            for name in server_names(&serde_json::json!({ "mcpServers": settings["mcpServers"] })) {
+                add(name, "local");
+            }
+        }
+    }
+    for dir in &folders {
+        for name in read_json(&dir.join(".mcp.json")).ok().flatten().iter().flat_map(server_names) {
+            add(name, "repo");
+        }
+    }
+    let plugins = read_json(&config.claude_dir.join("plugins").join("installed_plugins.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for (key, installs) in plugins["plugins"].as_object().into_iter().flatten() {
+        for install in installs.as_array().into_iter().flatten() {
+            if let Some(dir) = install["installPath"].as_str() {
+                for name in plugin_servers(key, Path::new(dir)) {
+                    add(name, "plugin");
+                }
+            }
+        }
+    }
+    // Connectors come from the account. This list only holds those used on this computer.
+    for name in claude["claudeAiMcpEverConnected"].as_array().into_iter().flatten() {
+        if let Some(name) = name.as_str() {
+            add(name.to_string(), "connector");
+        }
+    }
+
+    let codex_names = |config: &toml::Table| -> Vec<String> {
+        config
+            .get("mcp_servers")
+            .and_then(|servers| servers.as_table())
+            .into_iter()
+            .flat_map(|servers| servers.keys().cloned())
+            .collect()
+    };
+    for name in codex_names(&config.codex_config()?) {
+        // The name becomes part of a dotted path on the command line.
+        let controllable = is_identifier(&name);
+        add_server(&mut servers, "codex", name, "user", controllable);
+    }
+    // Codex reads these only in trusted repositories. Overriding a server it did not load
+    // would leave an incomplete entry and keep Codex from starting.
+    for dir in &folders {
+        let repo = fs::read_to_string(dir.join(".codex").join("config.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok());
+        for name in repo.iter().flat_map(codex_names) {
+            add_server(&mut servers, "codex", name, "repo", false);
+        }
+    }
+    Ok(servers)
+}
+
+/// Servers of `runner` the project's selection turns off. Empty while all are allowed.
+fn denied_servers(config: &CliConfig, project: &Project, session_id: &str, runner: &str) -> Result<Vec<String>> {
+    let Some(selected) = &project.mcp_servers else {
+        return Ok(vec![]);
+    };
+    Ok(known_servers(config, project, Some(session_id))?
+        .into_iter()
+        .filter(|server| server.runner == runner && server.controllable && !selected.contains(&server.id))
+        .map(|server| server.name)
+        .collect())
+}
+
+#[tauri::command]
+pub async fn list_mcp_servers(app: tauri::AppHandle, project_id: String) -> Result<Vec<McpServer>> {
+    known_servers(&CliConfig::from_env()?, &Project::load(&app, &project_id)?, None)
 }
 
 // ── Generated files ───────────────────────────────────────────────
@@ -559,6 +766,7 @@ fn context_version(root: &Path, project: &Project) -> Result<String> {
     list_files(&context_dir(root, Some(KNOWLEDGE_DIR))?)?.hash(&mut hasher);
     project.repos().collect::<Vec<_>>().hash(&mut hasher);
     project.project_memory.hash(&mut hasher);
+    project.mcp_servers.hash(&mut hasher);
     Ok(format!("{:016x}", hasher.finish()))
 }
 
@@ -628,7 +836,13 @@ fn prepare(
         );
     }
 
+    let denied = denied_servers(config, project, session_id, runner_type)?;
     if runner_type == "codex" {
+        for name in denied {
+            launch
+                .args
+                .extend(["-c".to_string(), format!("mcp_servers.{name}.enabled=false")]);
+        }
         if has_context {
             // Passing our own developer instructions replaces the user's, so theirs move
             // into the file. They may hold line breaks, which must not reach a command line.
@@ -656,6 +870,19 @@ fn prepare(
         let mut settings = serde_json::Map::new();
         if project.project_memory {
             settings.insert("autoMemoryDirectory".into(), memory.to_string_lossy().into());
+        }
+        if let Some(selected) = &project.mcp_servers {
+            // Entries of this list block a server by name whatever its source, so no server
+            // configuration has to be read or copied.
+            let denied: Vec<_> = denied
+                .iter()
+                .map(|name| serde_json::json!({ "serverName": name }))
+                .collect();
+            settings.insert("deniedMcpServers".into(), denied.into());
+            let connector = format!("claude-code:{CONNECTOR_PREFIX}");
+            if !selected.iter().any(|id| id.starts_with(&connector)) {
+                settings.insert("disableClaudeAiConnectors".into(), true.into());
+            }
         }
         if has_context {
             write(&context.join(CLAUDE_FILE), &document)?;
@@ -763,11 +990,7 @@ pub struct ClaudeMemory {
 /// Claude names the folder after the root of the git repository, or the folder itself.
 fn claude_memory_dir(claude_dir: &Path, repo: &str) -> Option<PathBuf> {
     let folder = PathBuf::from(expand_path(repo));
-    let git_root = folder
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .unwrap_or(&folder);
-    let encoded = claude_project_dir_name(git_root);
+    let encoded = claude_project_dir_name(git_root(&folder));
     fs::read_dir(claude_dir.join("projects"))
         .ok()?
         .flatten()
@@ -1137,6 +1360,7 @@ mod tests {
     fn config(temp: &TempDir) -> CliConfig {
         CliConfig {
             claude_dir: temp.0.join(".claude"),
+            claude_json: temp.0.join(".claude.json"),
             codex_dir: temp.0.join(".codex"),
         }
     }
@@ -1244,6 +1468,79 @@ mod tests {
         let failure = prepare(&root, &project(&[&temp.0]), "1", "codex", &config(&temp)).expect_err("damaged");
         assert_eq!(failure.code, "damagedConfig");
         assert!(!failure.detail.contains("secret"));
+    }
+
+    #[test]
+    fn unselected_servers_are_denied_by_name_without_copying_secrets() {
+        let temp = TempDir::new("mcp");
+        let root = temp.root();
+        let repo = temp.0.join("repo");
+        let worktree = temp.0.join("worktree");
+        temp.file("repo/.mcp.json", r#"{"mcpServers":{"repo-db":{"command":"x","env":{"KEY":"s3cret"}}}}"#);
+        temp.file("worktree/.mcp.json", r#"{"mcpServers":{"branch-only":{"command":"x"}}}"#);
+        temp.file("repo/.codex/config.toml", "[mcp_servers.repo-codex]\ncommand = \"x\"\n");
+        let plugin = temp.file("plugin/.mcp.json", r#"{"tools":{"command":"x"}}"#);
+        temp.file("plugin/.claude-plugin/plugin.json", r#"{"name":"kit","mcpServers":["./more.json"]}"#);
+        temp.file("plugin/more.json", r#"{"mcpServers":{"extra":{"command":"x"}}}"#);
+        let json = |value: serde_json::Value| value.to_string();
+        temp.file(".claude/plugins/installed_plugins.json", &json(serde_json::json!({
+            "version": 2, "plugins": { "kit@market": [{ "installPath": plugin.parent() }] },
+        })));
+        temp.file(".claude.json", &json(serde_json::json!({
+            "mcpServers": { "docs": { "command": "x", "env": { "TOKEN": "s3cret" } } },
+            "projects": {
+                (repo.to_string_lossy()): { "mcpServers": { "mine": { "url": "https://s3cret" } } },
+                "/somewhere/else": { "mcpServers": { "foreign": { "command": "x" } } },
+            },
+            "claudeAiMcpEverConnected": ["claude.ai Gmail", "claude.ai Drive"],
+        })));
+        temp.file(
+            ".codex/config.toml",
+            "[mcp_servers.docs]\ncommand = \"x\"\n[mcp_servers.\"odd.name\"]\ncommand = \"x\"\n[mcp_servers.web]\nurl = \"s3cret\"\n",
+        );
+
+        let mut project = project(&[&repo]);
+        project.sessions = vec![SavedSession {
+            id: "1".into(),
+            workdir: worktree.to_string_lossy().to_string(),
+            ..SavedSession::default()
+        }];
+        let listed = known_servers(&config(&temp), &project, None).expect("list");
+        assert!(!serde_json::to_string(&listed).expect("json").contains("s3cret"));
+        let find = |id: &str| listed.iter().find(|server| server.id == id).unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(find("claude-code:mine").sources, ["local"]);
+        assert_eq!(find("claude-code:plugin:kit:tools").sources, ["plugin"]);
+        assert!(!find("codex:odd.name").controllable && !find("codex:repo-codex").controllable);
+        assert!(!listed.iter().any(|server| server.name == "foreign"));
+
+        let settings_of = |project: &Project| -> serde_json::Value {
+            let launch = prepare(&root, project, "1", "claude-code", &config(&temp)).expect("prepare");
+            let path = launch.args.last().cloned().unwrap_or_default();
+            let text = fs::read_to_string(path).unwrap_or_else(|_| "{}".into());
+            assert!(!text.contains("s3cret"));
+            serde_json::from_str(&text).expect("json")
+        };
+        // The default passes nothing at all.
+        assert_eq!(settings_of(&project), serde_json::json!({}));
+
+        project.mcp_servers = Some(vec!["claude-code:docs".into(), "claude-code:claude.ai Gmail".into(), "codex:web".into()]);
+        let settings = settings_of(&project);
+        let denied: Vec<&str> = settings["deniedMcpServers"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .filter_map(|entry| entry["serverName"].as_str())
+            .collect();
+        assert_eq!(
+            denied,
+            ["mine", "repo-db", "branch-only", "plugin:kit:extra", "plugin:kit:tools", "claude.ai Drive"]
+        );
+        assert!(settings.get("disableClaudeAiConnectors").is_none());
+        let codex = prepare(&root, &project, "1", "codex", &config(&temp)).expect("codex");
+        assert_eq!(codex.args, ["-c", "mcp_servers.docs.enabled=false"]);
+
+        project.mcp_servers = Some(vec![]);
+        assert_eq!(settings_of(&project)["disableClaudeAiConnectors"], true);
     }
 
     #[test]

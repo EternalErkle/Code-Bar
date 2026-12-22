@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { isSameFolder } from "../services/paths";
 import { mirroredPersistStorage } from "./persistStorage";
 import type { SessionIsolation } from "./sessionStore";
 
@@ -24,6 +25,8 @@ export interface Workspace {
   id: string;
   name: string;
   path: string;
+  /// Further repositories of the project. `path` is the main one.
+  extraRepos?: string[];
   color: WorkspaceColorId;
   createdAt: number;
   order: number;
@@ -36,6 +39,11 @@ export interface Workspace {
   mcpServers?: string[];
 }
 
+/// Every repository of a project, the main one first.
+export function projectRepos(workspace: Workspace): string[] {
+  return [workspace.path, ...(workspace.extraRepos ?? [])];
+}
+
 interface WorkspaceStore {
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
@@ -43,6 +51,9 @@ interface WorkspaceStore {
   removeWorkspace: (id: string) => void;
   setActiveWorkspace: (id: string) => void;
   bringToFront: (id: string) => void;
+  addRepo: (id: string, path: string) => void;
+  /// Without the main repository, the next one takes its place. The last one stays.
+  removeRepo: (id: string, path: string) => void;
   updateWorkspace: (id: string, patch: Partial<Pick<Workspace, "name" | "color" | "defaultIsolation" | "defaultBaseBranch" | "projectMemory" | "mcpServers">>) => void;
 }
 
@@ -106,6 +117,23 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           ];
           return { workspaces: reordered, activeWorkspaceId: id };
         }),
+
+      addRepo: (id, path) =>
+        set((state) => ({
+          workspaces: state.workspaces.map((w) =>
+            w.id === id && !projectRepos(w).some((repo) => isSameFolder(repo, path))
+              ? { ...w, extraRepos: [...(w.extraRepos ?? []), path] }
+              : w
+          ),
+        })),
+
+      removeRepo: (id, path) =>
+        set((state) => ({
+          workspaces: state.workspaces.map((w) => {
+            const [main, ...extraRepos] = projectRepos(w).filter((repo) => !isSameFolder(repo, path));
+            return w.id === id && main ? { ...w, path: main, extraRepos } : w;
+          }),
+        })),
 
       updateWorkspace: (id, patch) =>
         set((state) => ({

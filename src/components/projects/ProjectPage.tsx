@@ -6,6 +6,7 @@ import { useWorkspaceStore } from "../../store/workspaceStore";
 import { handleTabListKeyDown } from "../ui/tabKeys";
 import { HistoryTab, InstructionsTab, KnowledgeTab, MemoryTab } from "./ContextTabs";
 import { McpTab } from "./McpTab";
+import { RepositoriesTab } from "./RepositoriesTab";
 import { ProjectErrorText, type ProjectTabProps } from "./parts";
 
 /// Tab id → content, in display order. The label is `projects.tabs.<id>`.
@@ -14,6 +15,7 @@ const TABS = {
   knowledge: KnowledgeTab,
   memory: MemoryTab,
   mcp: McpTab,
+  repositories: RepositoriesTab,
   history: HistoryTab,
 } satisfies Record<string, ComponentType<ProjectTabProps>>;
 type TabId = keyof typeof TABS;

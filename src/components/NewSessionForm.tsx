@@ -3,16 +3,16 @@ import { useEffect, useId, useMemo, useState, type CSSProperties, type ReactNode
 import { useAppI18n } from "../i18n";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
 import { useSessionStore, type SessionIsolation } from "../store/sessionStore";
-import { useWorkspaceStore, type Workspace } from "../store/workspaceStore";
+import { pathBasename, projectRepos, useWorkspaceStore, type Workspace } from "../store/workspaceStore";
 import {
   createSession,
-  isSameFolder,
   loadRepoOptions,
   toLifecycleError,
   type IsolationChoice,
   type LifecycleError,
   type RepoOptions,
 } from "../services/sessionLifecycle";
+import { isSameFolder } from "../services/paths";
 import { LifecycleErrorText } from "./LifecycleErrorText";
 
 const ISOLATIONS: SessionIsolation[] = ["worktree", "existing", "shared"];
@@ -61,7 +61,9 @@ export function NewSessionForm({ workspace, onClose }: { workspace: Workspace; o
   const sessions = useSessionStore((s) => s.sessions);
   const groupName = useId();
 
+  const repos = projectRepos(workspace);
   const [name, setName] = useState("");
+  const [repo, setRepo] = useState(workspace.path);
   const [options, setOptions] = useState<RepoOptions | null>(null);
   const [isolation, setIsolation] = useState<SessionIsolation>(workspace.defaultIsolation ?? "worktree");
   const [baseBranch, setBaseBranch] = useState("");
@@ -74,7 +76,7 @@ export function NewSessionForm({ workspace, onClose }: { workspace: Workspace; o
 
   useEffect(() => {
     let cancelled = false;
-    loadRepoOptions(workspace.path)
+    loadRepoOptions(repo)
       .then((loaded) => {
         if (cancelled) return;
         setOptions(loaded);
@@ -92,7 +94,16 @@ export function NewSessionForm({ workspace, onClose }: { workspace: Workspace; o
         if (!cancelled) setError(toLifecycleError(e));
       });
     return () => { cancelled = true; };
-  }, [workspace.path, workspace.defaultBaseBranch]);
+  }, [repo, workspace.defaultBaseBranch]);
+
+  const changeRepo = (path: string) => {
+    setRepo(path);
+    setOptions(null);
+    setError(null);
+    setExistingBranch("");
+    setExistingWorktree("");
+    setIsolation(workspace.defaultIsolation ?? "worktree");
+  };
 
   const freeBranches = useMemo(() => {
     const branches = options?.branches ?? [];
@@ -106,7 +117,7 @@ export function NewSessionForm({ workspace, onClose }: { workspace: Workspace; o
   const isAvailable = (value: SessionIsolation) =>
     value === "shared" || (gitReady && (value === "worktree" || options.worktrees.length > 0));
 
-  const targetFolder = isolation === "shared" ? workspace.path : isolation === "existing" ? existingWorktree : "";
+  const targetFolder = isolation === "shared" ? repo : isolation === "existing" ? existingWorktree : "";
   const folderUser = targetFolder
     ? sessions.find((session) =>
         (session.status === "running" || session.status === "waiting") && isSameFolder(session.workdir, targetFolder))
@@ -126,7 +137,7 @@ export function NewSessionForm({ workspace, onClose }: { workspace: Workspace; o
     setBusy(true);
     setError(null);
     try {
-      const created = await createSession({ workspace, name: name.trim(), choice });
+      const created = await createSession({ workspace, name: name.trim(), choice, repoPath: repo });
       if (saveDefault && isolation !== "existing") {
         useWorkspaceStore.getState().updateWorkspace(workspace.id, {
           defaultIsolation: isolation,
@@ -198,6 +209,18 @@ export function NewSessionForm({ workspace, onClose }: { workspace: Workspace; o
                 />
               )}
             </Field>
+
+            {repos.length > 1 && (
+              <Field label={t("projects.repositories.label")}>
+                {(id) => (
+                  <select id={id} value={repo} disabled={busy} onChange={(e) => changeRepo(e.target.value)} style={controlStyle}>
+                    {repos.map((path) => (
+                      <option key={path} value={path}>{`${pathBasename(path)} - ${path}`}</option>
+                    ))}
+                  </select>
+                )}
+              </Field>
+            )}
 
             <fieldset style={{ border: "none", margin: 0, padding: 0, minWidth: 0 }}>
               <legend style={{ padding: 0, fontSize: 11, color: "var(--ci-text-muted)", fontWeight: 500, marginBottom: 4 }}>

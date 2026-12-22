@@ -215,6 +215,7 @@ const messages = {
         memory: "记忆",
         history: "历史",
         mcp: "MCP 服务器",
+        repositories: "仓库",
       },
       editor: {
         discard: "放弃更改",
@@ -295,6 +296,16 @@ const messages = {
         newServers: "之后添加的服务器在选中之前保持关闭。",
         unknownServers: "Code Bar 在配置文件中找不到的服务器仍会启动，例如组织提供的服务器和 Codex 插件的服务器。",
         connectorsPartial: "选中任一 claude.ai 连接器后，尚未在此电脑上使用过的连接器也会加载。全部取消选中即可关闭所有连接器。",
+      },
+      repositories: {
+        description: "新会话可以在其中任一仓库中工作，并能访问其他仓库。",
+        add: "添加仓库",
+        main: "主仓库",
+        sessions: "会话：{{sessions}}",
+        hasSessions: "请先删除此仓库的会话",
+        last: "项目至少需要一个仓库",
+        duplicate: "此仓库已在项目中",
+        label: "仓库",
       },
     },
     session: {
@@ -734,6 +745,7 @@ const messages = {
         memory: "Memory",
         history: "History",
         mcp: "MCP servers",
+        repositories: "Repositories",
       },
       editor: {
         discard: "Discard changes",
@@ -814,6 +826,16 @@ const messages = {
         newServers: "Servers added later stay off until you select them.",
         unknownServers: "Servers that Code Bar cannot find in the configuration files still start, such as those your organization provides and those of Codex plugins.",
         connectorsPartial: "While any claude.ai connector is selected, connectors not yet used on this computer also load. Clear all of them to turn every connector off.",
+      },
+      repositories: {
+        description: "New sessions can work in any of these repositories and have access to the others.",
+        add: "Add repository",
+        main: "Main",
+        sessions: "Sessions: {{sessions}}",
+        hasSessions: "Delete the sessions of this repository first",
+        last: "A project needs at least one repository",
+        duplicate: "This repository is already in the project",
+        label: "Repository",
       },
     },
     session: {
@@ -1253,6 +1275,7 @@ const messages = {
         memory: "الذاكرة",
         history: "السجل",
         mcp: "خوادم MCP",
+        repositories: "المستودعات",
       },
       editor: {
         discard: "تجاهل التغييرات",
@@ -1333,6 +1356,16 @@ const messages = {
         newServers: "تبقى الخوادم المضافة لاحقًا متوقفة حتى تحددها.",
         unknownServers: "تستمر الخوادم التي لا يجدها Code Bar في ملفات الإعداد بالعمل، مثل خوادم مؤسستك وخوادم إضافات Codex.",
         connectorsPartial: "عند تحديد أي موصل claude.ai تُحمّل أيضًا الموصلات التي لم تُستخدم بعد على هذا الجهاز. ألغِ تحديدها كلها لإيقاف جميع الموصلات.",
+      },
+      repositories: {
+        description: "يمكن للجلسات الجديدة العمل في أي من هذه المستودعات والوصول إلى البقية.",
+        add: "إضافة مستودع",
+        main: "الرئيسي",
+        sessions: "الجلسات: {{sessions}}",
+        hasSessions: "احذف جلسات هذا المستودع أولًا",
+        last: "يحتاج المشروع إلى مستودع واحد على الأقل",
+        duplicate: "هذا المستودع موجود في المشروع بالفعل",
+        label: "المستودع",
       },
     },
     session: {

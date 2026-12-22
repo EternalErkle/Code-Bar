@@ -13,6 +13,7 @@ import {
 } from "../store/workspaceStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
+import { registerRepo } from "../services/sessionLifecycle";
 import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
 import { ProjectPage } from "./projects/ProjectPage";
 
@@ -73,17 +74,7 @@ function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
     const trimmed = path.trim();
     if (!trimmed) { setError(t("common.pathRequired")); return; }
     const workspaceId = addWorkspace(trimmed, name.trim() || undefined, color);
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("clear_deleted_items", {
-        sessionIds: [],
-        workspaceIds: [],
-        sessionRefs: [],
-        workspaceRefs: [{ workspaceId, path: trimmed }],
-      }).catch((e) => {
-        console.warn("[ui-state] clear deleted workspace failed:", e);
-      });
-    }
-    invoke("trust_workspace", { path: trimmed }).catch(() => {});
+    await registerRepo(workspaceId, trimmed);
     onDone();
   };
 

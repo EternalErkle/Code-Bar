@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { useExplorerStore } from "./explorerStore";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { getI18n } from "../i18n";
+import { isSameFolder } from "../services/paths";
 import { mirroredPersistStorage } from "./persistStorage";
 import { useSettingsStore, type RunnerConfig } from "./settingsStore";
 
@@ -141,7 +142,9 @@ function isSameLogicalSession(existing: ClaudeSession, incoming: ClaudeSession):
   const existingBranchName = normalizeSessionIdentityValue(existing.branchName);
   const incomingBranchName = normalizeSessionIdentityValue(incoming.branchName);
   if (existingBranchName && incomingBranchName) {
-    return existing.workspaceId === incoming.workspaceId && existingBranchName === incomingBranchName;
+    // Two repositories of a project can have a branch of the same name.
+    const sameRepo = !existing.repoPath || !incoming.repoPath || isSameFolder(existing.repoPath, incoming.repoPath);
+    return existing.workspaceId === incoming.workspaceId && sameRepo && existingBranchName === incomingBranchName;
   }
 
   return existing.workspaceId === incoming.workspaceId && existing.createdAt === incoming.createdAt;

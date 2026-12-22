@@ -30,13 +30,6 @@ pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
-    if paths.iter().any(|existing| existing == &candidate) {
-        return;
-    }
-    paths.push(candidate);
-}
-
 pub fn home_dir() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
@@ -78,13 +71,6 @@ pub fn sanitize_fs_component(value: &str) -> String {
             }
         })
         .collect()
-}
-
-pub fn codebar_runtime_dir() -> PathBuf {
-    let base = home_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(".codebar").join("run");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
 }
 
 pub fn codebar_tmp_dir() -> PathBuf {
@@ -195,14 +181,6 @@ pub fn expand_path(path: &str) -> String {
     path.to_string()
 }
 
-pub fn resolve_path_from_workdir(workdir: &str, path: &str) -> PathBuf {
-    let expanded_path = PathBuf::from(expand_path(path));
-    if expanded_path.is_absolute() {
-        return expanded_path;
-    }
-    PathBuf::from(expand_path(workdir)).join(expanded_path)
-}
-
 pub fn normalize_expanded_path(path: &str) -> String {
     let mut normalized = expand_path(path).trim().replace('\\', "/");
     if normalized == "/" {
@@ -232,123 +210,110 @@ pub fn normalize_expanded_path(path: &str) -> String {
     normalized
 }
 
-fn provider_storage_spec(
-    runner_type: &str,
-) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+fn provider_storage_spec(runner_type: &str) -> Option<(&'static str, &'static str)> {
     match runner_type {
-        "claude-code" => Some((".claude", "claude", &["CLAUDE_HOME", "CLAUDE_CONFIG_DIR"])),
-        "codex" => Some((".codex", "codex", &["CODEX_HOME"])),
+        "claude-code" => Some((".claude", "CLAUDE_CONFIG_DIR")),
+        "codex" => Some((".codex", "CODEX_HOME")),
         _ => None,
     }
 }
 
-fn provider_runtime_candidates(cli_path: &str, hidden_dir_name: &str) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if cli_path.trim().is_empty() {
-        return candidates;
-    }
-
-    let mut sources = vec![PathBuf::from(cli_path)];
-    if let Ok(canonical) = std::fs::canonicalize(cli_path) {
-        push_unique_path(&mut sources, canonical);
-    }
-
-    for source in sources {
-        let start = if source.is_dir() {
-            source
-        } else {
-            source
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(cli_path))
-        };
-
-        let mut current: Option<&Path> = Some(start.as_path());
-        for _ in 0..6 {
-            let Some(dir) = current else {
-                break;
-            };
-            push_unique_path(&mut candidates, dir.join(hidden_dir_name));
-            current = dir.parent();
-        }
-    }
-
-    candidates
-}
-
-pub fn resolve_provider_dir(runner_type: &str, cli_path_override: &str) -> Option<PathBuf> {
-    let (hidden_dir_name, xdg_dir_name, env_vars) = provider_storage_spec(runner_type)?;
-    let mut candidates = Vec::new();
-    let mut env_candidates = Vec::new();
-
-    for env_var in env_vars {
-        let Ok(value) = std::env::var(env_var) else {
-            continue;
-        };
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(expand_path(trimmed));
-        push_unique_path(&mut env_candidates, path.clone());
-        push_unique_path(&mut candidates, path);
-    }
-
-    let resolved_cli = if !cli_path_override.trim().is_empty() {
-        crate::cli_detect::resolve_command_path(cli_path_override)
-    } else {
-        find_cli_path(runner_type, "")
-    };
-    for candidate in provider_runtime_candidates(&resolved_cli, hidden_dir_name) {
-        push_unique_path(&mut candidates, candidate);
-    }
-
-    if let Ok(xdg_config_home) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg_config_home.trim();
-        if !trimmed.is_empty() {
-            push_unique_path(
-                &mut candidates,
-                PathBuf::from(expand_path(trimmed)).join(xdg_dir_name),
-            );
-        }
-    }
-
-    if let Ok(xdg_data_home) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg_data_home.trim();
-        if !trimmed.is_empty() {
-            push_unique_path(
-                &mut candidates,
-                PathBuf::from(expand_path(trimmed)).join(xdg_dir_name),
-            );
-        }
-    }
-
-    let home_candidate = home_dir().map(|home| home.join(hidden_dir_name));
-    if let Some(home) = home_dir() {
-        push_unique_path(&mut candidates, home.join(".config").join(xdg_dir_name));
-        push_unique_path(&mut candidates, home.join(".local/share").join(xdg_dir_name));
-    }
-    if let Some(path) = &home_candidate {
-        push_unique_path(&mut candidates, path.clone());
-    }
-
-    if let Some(existing) = candidates.iter().find(|candidate| candidate.exists()) {
-        return Some(existing.clone());
-    }
-
-    env_candidates
-        .into_iter()
-        .next()
-        .or(home_candidate)
-        .or_else(|| candidates.into_iter().next())
-}
-
-pub fn resolve_provider_file_path(
-    runner_type: &str,
-    cli_path_override: &str,
-    relative_path: &str,
+/// The directory the CLI itself uses: its own environment variable if set,
+/// otherwise a hidden directory in the user's home.
+///
+/// Deliberately independent of where the CLI is installed. Searching the parents of
+/// the executable picks up unrelated directories such as `C:\.claude`.
+fn provider_dir(
+    hidden_dir_name: &str,
+    env_override: Option<&str>,
+    home: Option<&Path>,
 ) -> Option<PathBuf> {
-    resolve_provider_dir(runner_type, cli_path_override).map(|dir| dir.join(relative_path))
+    match env_override.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(expand_path(value))),
+        None => home.map(|home| home.join(hidden_dir_name)),
+    }
+}
+
+pub fn resolve_provider_dir(runner_type: &str) -> Option<PathBuf> {
+    let (hidden_dir_name, env_var) = provider_storage_spec(runner_type)?;
+    provider_dir(
+        hidden_dir_name,
+        std::env::var(env_var).ok().as_deref(),
+        home_dir().as_deref(),
+    )
+}
+
+pub fn resolve_provider_file_path(runner_type: &str, relative_path: &str) -> Option<PathBuf> {
+    resolve_provider_dir(runner_type).map(|dir| dir.join(relative_path))
+}
+
+/// `.claude.json` sits next to `~/.claude`, but inside CLAUDE_CONFIG_DIR when that is set.
+pub fn claude_state_file_path() -> Option<PathBuf> {
+    match std::env::var("CLAUDE_CONFIG_DIR") {
+        Ok(value) if !value.trim().is_empty() => {
+            Some(PathBuf::from(expand_path(value.trim())).join(".claude.json"))
+        }
+        _ => home_dir().map(|home| home.join(".claude.json")),
+    }
+}
+
+fn legacy_dirs_near_cli(cli_path: &Path, hidden_dir_name: &str) -> Vec<PathBuf> {
+    [Some(cli_path.to_path_buf()), std::fs::canonicalize(cli_path).ok()]
+        .into_iter()
+        .flatten()
+        .flat_map(|source| {
+            source
+                .ancestors()
+                .skip(1)
+                .take(6)
+                .map(|dir| dir.join(hidden_dir_name))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Existing directories that older versions may have written hooks to instead of
+/// [`resolve_provider_dir`]. Only used to clean up those entries.
+pub fn legacy_provider_dirs(runner_type: &str) -> Vec<PathBuf> {
+    let Some((hidden_dir_name, _)) = provider_storage_spec(runner_type) else {
+        return Vec::new();
+    };
+    let plain_name = hidden_dir_name.trim_start_matches('.');
+
+    let mut candidates = legacy_dirs_near_cli(
+        Path::new(&find_cli_path(runner_type, "")),
+        hidden_dir_name,
+    );
+    if runner_type == "claude-code" {
+        candidates.extend(std::env::var("CLAUDE_HOME").ok().map(PathBuf::from));
+    }
+    for env_var in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        candidates.extend(
+            std::env::var(env_var)
+                .ok()
+                .map(|dir| PathBuf::from(dir).join(plain_name)),
+        );
+    }
+    if let Some(home) = home_dir() {
+        candidates.push(home.join(".config").join(plain_name));
+        candidates.push(home.join(".local/share").join(plain_name));
+        candidates.push(home.join(hidden_dir_name));
+    }
+
+    let current = resolve_provider_dir(runner_type).and_then(|dir| dir.canonicalize().ok());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !candidate.is_absolute() {
+            continue;
+        }
+        let Ok(dir) = candidate.canonicalize() else {
+            continue;
+        };
+        if Some(&dir) != current.as_ref() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// 根据 runner_type 查找 CLI 可执行文件路径
@@ -388,5 +353,45 @@ mod shim_tests {
             Some("../pkg/cli.js")
         );
         assert_eq!(extract_target_from_cmd_shim("@echo off\r\necho %*"), None);
+    }
+}
+
+#[cfg(test)]
+mod provider_dir_tests {
+    use super::*;
+    use crate::config_file::tests::TestDir;
+
+    /// The CLI lives in `<root>/nvm4w/nodejs`, a stray `.claude` sits in the drive
+    /// root, and the real one is in the user's home. The stray one used to win.
+    #[test]
+    fn a_config_dir_above_the_cli_does_not_shadow_the_home_dir() {
+        let root = TestDir::new("provider-dir");
+        let home = root.0.join("Users").join("me");
+        let cli = root.0.join("nvm4w").join("nodejs").join("claude.CMD");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, "").unwrap();
+        std::fs::create_dir_all(root.0.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+        assert_eq!(
+            provider_dir(".claude", None, Some(&home)),
+            Some(home.join(".claude"))
+        );
+        // The stray directory is still found for cleaning up old entries.
+        assert!(legacy_dirs_near_cli(&cli, ".claude").contains(&root.0.join(".claude")));
+    }
+
+    #[test]
+    fn environment_override_wins_and_blank_is_ignored() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            provider_dir(".codex", Some(" /data/codex "), Some(home)),
+            Some(PathBuf::from("/data/codex"))
+        );
+        assert_eq!(
+            provider_dir(".codex", Some("  "), Some(home)),
+            Some(home.join(".codex"))
+        );
+        assert_eq!(provider_dir(".codex", None, None), None);
     }
 }

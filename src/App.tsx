@@ -21,6 +21,7 @@ import { WorkbenchCenter } from "./workbench/WorkbenchCenter";
 // 设置面板按需加载：它只在用户打开设置时才需要，
 // 静态引入会把它连同依赖一起塞进首屏 chunk。
 const Settings = lazy(() => import("./components/Settings"));
+import { useSessionStatusEvents } from "./hooks/useSessionStatusEvents";
 import { ensureI18n, getLocaleDirection, resolveEffectiveLocale, useAppI18n } from "./i18n";
 import { useSessionStore, type DiffFile, type ClaudeSession } from "./store/sessionStore";
 import {
@@ -71,6 +72,7 @@ export default function App() {
   const updateSession = useSessionStore((s) => s.updateSession);
   const setActiveSession = useSessionStore((s) => s.setActiveSession);
   const setExpandedSession = useSessionStore((s) => s.setExpandedSession);
+  useSessionStatusEvents();
   const setScmSnapshot = useScmStore((s) => s.setSnapshot);
   const setScmStatus = useScmStore((s) => s.setStatus);
   const setScmDiffOverride = useScmStore((s) => s.setDiffOverride);
@@ -486,11 +488,9 @@ export default function App() {
         const session = useSessionStore
           .getState()
           .sessions.find((x) => x.id === payload.session_id);
-        const existing = session?.providerSessionId?.trim();
-        // 避免被“新建但空壳”的 provider 会话覆盖已有可恢复会话 ID
-        if (existing && existing !== payload.provider_session_id) {
-          return;
-        }
+        // id 变化是正常的（/clear、/resume）。后端只在会话自身的 CLI 真正开始工作后
+        // 才发出此事件，空壳会话和嵌套启动的 CLI 不会走到这里。
+        if (session && session.runner.type !== payload.runner_type) return;
         updateSession(payload.session_id, {
           providerSessionId: payload.provider_session_id,
         });

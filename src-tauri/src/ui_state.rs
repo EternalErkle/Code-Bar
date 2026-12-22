@@ -11,7 +11,7 @@ use tauri::Manager;
 
 use crate::git::worktree::{current_branch, default_base_branch, is_linked_worktree_of};
 use crate::runtime_scope::{known_worktree_dirs, ui_state_namespace_dir};
-use crate::util::{home_dir, normalize_expanded_path};
+use crate::util::normalize_expanded_path;
 
 const UI_STATE_DIR: &str = "ui-state";
 const DELETED_UI_STATE_KEY: &str = "code-bar-deleted-items";
@@ -674,7 +674,7 @@ mod claude_dir_match_tests {
 impl ClaudeHistoryIndex {
     fn load() -> Self {
         let mut project_dirs = Vec::new();
-        let Some(projects_dir) = home_dir().map(|home| home.join(".claude").join("projects")) else {
+        let Some(projects_dir) = crate::util::resolve_provider_file_path("claude-code", "projects") else {
             return Self { project_dirs };
         };
         let Ok(project_entries) = fs::read_dir(&projects_dir) else {
@@ -804,7 +804,7 @@ fn extract_codex_first_task(json: &serde_json::Value) -> Option<String> {
 const MAX_CODEX_HISTORY_FILES: usize = 400;
 
 fn load_codex_history_index() -> HashMap<String, RecoveryHint> {
-    let Some(sessions_dir) = home_dir().map(|home| home.join(".codex").join("sessions")) else {
+    let Some(sessions_dir) = crate::util::resolve_provider_file_path("codex", "sessions") else {
         return HashMap::new();
     };
 

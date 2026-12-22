@@ -1,45 +1,18 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
+use serde_json::Value;
 
-use crate::util::background_command;
+use crate::util::resolve_provider_file_path;
 
 /// 进程级共享的 blocking HTTP 客户端。
 /// 每次调用都 build 一个 client 会启动一条新的运行时线程，这里只构建一次。
 static HTTP_CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
 
-/// 上游 429 后的冷却截止时间（epoch ms）+ 最近一次成功的快照。
-///
-/// 卡片每次挂载都会立即刷新一次，重启和切换 runner 都会重新挂载；再叠加 3 分钟
-/// 轮询，短时间内很容易把这个端点打到限流。冷却期内直接复用上次快照，既不再发
-/// 请求，也不会让卡片退化成报错。
-static CLAUDE_COOLDOWN_UNTIL_MS: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
-static CLAUDE_LAST_SNAPSHOT: std::sync::Mutex<Option<RunnerUsageSnapshot>> =
-    std::sync::Mutex::new(None);
-
-fn set_claude_cooldown_until(until_ms: i64) {
-    if let Ok(mut guard) = CLAUDE_COOLDOWN_UNTIL_MS.lock() {
-        *guard = until_ms;
-    }
-}
-
-fn claude_cooldown_remaining_ms() -> i64 {
-    let until = CLAUDE_COOLDOWN_UNTIL_MS
-        .lock()
-        .map(|guard| *guard)
-        .unwrap_or(0);
-    (until - now_ms()).max(0)
-}
-
-fn remember_claude_snapshot(snapshot: &RunnerUsageSnapshot) {
-    if let Ok(mut guard) = CLAUDE_LAST_SNAPSHOT.lock() {
-        *guard = Some(snapshot.clone());
-    }
-}
-
-fn last_claude_snapshot() -> Option<RunnerUsageSnapshot> {
-    CLAUDE_LAST_SNAPSHOT.lock().ok().and_then(|g| g.clone())
-}
+const MINUTE_MS: i64 = 60 * 1000;
+/// The endpoint keeps answering 429 when it is asked again too early.
+const MIN_BACKOFF_MS: i64 = 5 * MINUTE_MS;
+const MAX_BACKOFF_MS: i64 = 60 * MINUTE_MS;
 
 fn http_client() -> Result<&'static reqwest::blocking::Client, &'static str> {
     HTTP_CLIENT
@@ -53,17 +26,12 @@ fn http_client() -> Result<&'static reqwest::blocking::Client, &'static str> {
         .map_err(|err| err.as_str())
 }
 
-#[derive(Debug, serde::Serialize)]
-struct ClaudeMessageRequest<'a> {
-    model: &'a str,
-    max_tokens: u32,
-    messages: [ClaudeMessage<'a>; 1],
-}
-
-#[derive(Debug, serde::Serialize)]
-struct ClaudeMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelUsageLimit {
+    /// Model family as named by the provider, e.g. "opus".
+    pub model: String,
+    pub used_percent: f64,
+    pub resets_at_ms: Option<i64>,
 }
 
 /// Structured usage snapshot.
@@ -71,50 +39,165 @@ struct ClaudeMessage<'a> {
 /// Every user-visible string is either a number, an epoch-millisecond timestamp,
 /// or a stable machine-readable code that the frontend translates. The backend
 /// never returns pre-formatted display text.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RunnerUsageSnapshot {
     pub runner_type: String,
-    /// "oauth" | "api-key" | "unsupported"
-    pub source: String,
     /// Raw plan identifier reported by the provider (not translated).
     pub plan: Option<String>,
     pub five_hour_used_percent: Option<f64>,
     pub five_hour_resets_at_ms: Option<i64>,
     pub seven_day_used_percent: Option<f64>,
     pub seven_day_resets_at_ms: Option<i64>,
+    /// Weekly limits for single models, if the plan has them.
+    pub model_limits: Vec<ModelUsageLimit>,
     pub credits_balance: Option<String>,
     pub credits_unlimited: bool,
+    /// When the figures were fetched, not when they were last asked for.
     pub last_refreshed_at_ms: i64,
+    /// The figures are from an earlier request; `error_code` says why.
+    pub stale: bool,
     /// Stable i18n key suffix, e.g. "noCredentials". Translated by the UI.
     pub error_code: Option<String>,
     /// Untranslated technical detail, shown only as a secondary line.
     pub error_detail: Option<String>,
 }
 
-impl RunnerUsageSnapshot {
-    fn empty(runner_type: &str, source: &str) -> Self {
+#[derive(Debug, Clone, PartialEq)]
+struct UsageError {
+    code: &'static str,
+    detail: Option<String>,
+    /// Set for a 429: the wait the provider asked for, if it named one.
+    retry_after_ms: Option<i64>,
+}
+
+impl UsageError {
+    fn new(code: &'static str) -> Self {
         Self {
-            runner_type: runner_type.to_string(),
-            source: source.to_string(),
-            plan: None,
-            five_hour_used_percent: None,
-            five_hour_resets_at_ms: None,
-            seven_day_used_percent: None,
-            seven_day_resets_at_ms: None,
-            credits_balance: None,
-            credits_unlimited: false,
-            last_refreshed_at_ms: now_ms(),
-            error_code: None,
-            error_detail: None,
+            code,
+            detail: None,
+            retry_after_ms: None,
         }
     }
 
-    fn failure(runner_type: &str, code: &str, detail: Option<String>) -> Self {
-        let mut snapshot = Self::empty(runner_type, "unsupported");
-        snapshot.error_code = Some(code.to_string());
-        snapshot.error_detail = detail;
-        snapshot
+    fn with_detail(code: &'static str, detail: impl ToString) -> Self {
+        Self {
+            detail: Some(detail.to_string()),
+            ..Self::new(code)
+        }
     }
+
+    /// Whether the last figures still describe the account that is logged in.
+    fn keeps_last_figures(&self) -> bool {
+        !matches!(self.code, "noCredentials" | "noSubscriptionLimits")
+    }
+}
+
+/// Last good figures and 429 backoff of one provider.
+#[derive(Debug, Default)]
+struct UsageCache {
+    last_good: Option<RunnerUsageSnapshot>,
+    blocked_until_ms: i64,
+}
+
+impl UsageCache {
+    /// `fetch` is skipped while a 429 backoff is running.
+    fn refresh(
+        &mut self,
+        runner_type: &str,
+        now: i64,
+        fetch: impl FnOnce() -> Result<RunnerUsageSnapshot, UsageError>,
+    ) -> RunnerUsageSnapshot {
+        let result = if now < self.blocked_until_ms {
+            Err(UsageError::new("rateLimited"))
+        } else {
+            fetch()
+        };
+
+        let error = match result {
+            Ok(mut snapshot) => {
+                snapshot.runner_type = runner_type.to_string();
+                snapshot.last_refreshed_at_ms = now;
+                self.last_good = Some(snapshot.clone());
+                return snapshot;
+            }
+            Err(error) => error,
+        };
+
+        if let Some(wait) = error.retry_after_ms {
+            self.blocked_until_ms = now + wait.clamp(MIN_BACKOFF_MS, MAX_BACKOFF_MS);
+        }
+        if !error.keeps_last_figures() {
+            self.last_good = None;
+        }
+
+        let stale = self.last_good.is_some();
+        let code = match error.code {
+            "rateLimited" if !stale => "rateLimitedNoData",
+            code => code,
+        };
+        RunnerUsageSnapshot {
+            stale,
+            error_code: Some(code.to_string()),
+            error_detail: error.detail,
+            ..self.last_good.clone().unwrap_or_else(|| RunnerUsageSnapshot {
+                runner_type: runner_type.to_string(),
+                last_refreshed_at_ms: now,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+static CLAUDE_CACHE: Mutex<UsageCache> = Mutex::new(EMPTY_CACHE);
+static CODEX_CACHE: Mutex<UsageCache> = Mutex::new(EMPTY_CACHE);
+const EMPTY_CACHE: UsageCache = UsageCache {
+    last_good: None,
+    blocked_until_ms: 0,
+};
+
+/// Sends a usage request and parses the JSON body.
+fn request_usage(request: reqwest::blocking::RequestBuilder) -> Result<Value, UsageError> {
+    let response = request
+        .header("Accept", "application/json")
+        .header("User-Agent", "Code-Bar")
+        .send()
+        .map_err(|err| UsageError::with_detail("requestFailed", err))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let code = match status.as_u16() {
+            401 => "unauthorized",
+            429 => "rateLimited",
+            _ => "requestFailed",
+        };
+        let retry_after_ms = (code == "rateLimited").then(|| {
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .map_or(0, |seconds| seconds.saturating_mul(1000))
+        });
+        return Err(UsageError {
+            retry_after_ms,
+            ..UsageError::with_detail(code, status)
+        });
+    }
+    response
+        .json()
+        .map_err(|err| UsageError::with_detail("responseUnreadable", err))
+}
+
+/// Reads a CLI's credentials file. A missing file means "not logged in".
+fn read_credentials(runner_type: &str, file_name: &str) -> Result<Value, UsageError> {
+    let path = resolve_provider_file_path(runner_type, file_name)
+        .ok_or_else(|| UsageError::new("noCredentials"))?;
+    let text = std::fs::read_to_string(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => UsageError::new("noCredentials"),
+        _ => UsageError::with_detail("credentialsUnreadable", err),
+    })?;
+    // The parse error is not passed on: it could quote part of the file.
+    serde_json::from_str(&text).map_err(|_| UsageError::new("credentialsUnreadable"))
 }
 
 fn now_ms() -> i64 {
@@ -188,10 +271,6 @@ fn parse_rfc3339_ms(value: &str) -> Option<i64> {
     Some(millis)
 }
 
-fn parse_header_f64(response: &reqwest::blocking::Response, name: &str) -> Option<f64> {
-    response.headers().get(name)?.to_str().ok()?.parse::<f64>().ok()
-}
-
 // ── Codex ────────────────────────────────────────────────────────────
 
 #[derive(Debug, serde::Deserialize)]
@@ -209,321 +288,192 @@ struct CodexRateLimit {
 
 #[derive(Debug, serde::Deserialize)]
 struct CodexWindow {
-    used_percent: Option<i64>,
+    used_percent: Option<f64>,
     reset_at: Option<i64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 struct CodexCredits {
-    #[allow(dead_code)]
-    has_credits: Option<bool>,
     unlimited: Option<bool>,
     balance: Option<serde_json::Value>,
 }
 
-fn fetch_codex_usage_via_http() -> RunnerUsageSnapshot {
-    let auth_path = std::path::PathBuf::from(crate::util::home_dir().unwrap_or_default())
-        .join(".codex")
-        .join("auth.json");
-    let Ok(text) = std::fs::read_to_string(&auth_path) else {
-        return RunnerUsageSnapshot::failure("codex", "noCredentials", None);
+fn fetch_codex_usage() -> Result<RunnerUsageSnapshot, UsageError> {
+    let credentials = read_credentials("codex", "auth.json")?;
+    let token = |name: &str| {
+        credentials
+            .pointer(&format!("/tokens/{name}"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
     };
-
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return RunnerUsageSnapshot::failure("codex", "credentialsUnreadable", None);
-    };
-
-    let access_token = value
-        .get("tokens")
-        .and_then(|v| v.get("access_token"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let account_id = value
-        .get("tokens")
-        .and_then(|v| v.get("account_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if access_token.is_empty() {
-        return RunnerUsageSnapshot::failure("codex", "noCredentials", None);
+    if token("access_token").is_empty() {
+        return Err(UsageError::new("noCredentials"));
     }
 
-    let client = match http_client() {
-        Ok(client) => client,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure("codex", "requestFailed", Some(err.to_string()))
-        }
-    };
+    let client = http_client().map_err(|err| UsageError::with_detail("requestFailed", err))?;
+    let body = request_usage(
+        client
+            .get("https://chatgpt.com/backend-api/wham/usage")
+            .bearer_auth(token("access_token"))
+            .header("ChatGPT-Account-Id", token("account_id")),
+    )?;
+    parse_codex_usage(body)
+}
 
-    let response = match client
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("Accept", "application/json")
-        .header("User-Agent", "Code-Bar")
-        .header("ChatGPT-Account-Id", account_id)
-        .send()
-    {
-        Ok(response) => response,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure("codex", "requestFailed", Some(err.to_string()))
-        }
-    };
+fn parse_codex_usage(body: Value) -> Result<RunnerUsageSnapshot, UsageError> {
+    let parsed: CodexUsageResponse = serde_json::from_value(body)
+        .map_err(|err| UsageError::with_detail("responseUnreadable", err))?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let code = if status.as_u16() == 401 { "unauthorized" } else { "requestFailed" };
-        return RunnerUsageSnapshot::failure("codex", code, Some(status.to_string()));
+    let window = |window: Option<&CodexWindow>| {
+        (
+            window.and_then(|w| w.used_percent),
+            window.and_then(|w| w.reset_at).map(|seconds| seconds * 1000),
+        )
+    };
+    let limits = parsed.rate_limit.as_ref();
+    let (five_hour, five_hour_reset) = window(limits.and_then(|l| l.primary_window.as_ref()));
+    let (seven_day, seven_day_reset) = window(limits.and_then(|l| l.secondary_window.as_ref()));
+    let credits = parsed.credits.as_ref();
+
+    let snapshot = RunnerUsageSnapshot {
+        plan: parsed.plan_type,
+        five_hour_used_percent: five_hour,
+        five_hour_resets_at_ms: five_hour_reset,
+        seven_day_used_percent: seven_day,
+        seven_day_resets_at_ms: seven_day_reset,
+        credits_balance: credits.and_then(|c| c.balance.as_ref()).map(|balance| {
+            balance
+                .as_str()
+                .map_or_else(|| balance.to_string(), ToString::to_string)
+        }),
+        credits_unlimited: credits.and_then(|c| c.unlimited).unwrap_or(false),
+        ..Default::default()
+    };
+    if five_hour.is_none() && seven_day.is_none() && snapshot.credits_balance.is_none() {
+        return Err(UsageError::new("responseUnreadable"));
     }
-
-    let parsed: CodexUsageResponse = match response.json() {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure(
-                "codex",
-                "responseUnreadable",
-                Some(err.to_string()),
-            )
-        }
-    };
-
-    let primary = parsed.rate_limit.as_ref().and_then(|r| r.primary_window.as_ref());
-    let secondary = parsed.rate_limit.as_ref().and_then(|r| r.secondary_window.as_ref());
-
-    let mut snapshot = RunnerUsageSnapshot::empty("codex", "oauth");
-    snapshot.plan = parsed.plan_type;
-    snapshot.five_hour_used_percent = primary.and_then(|w| w.used_percent).map(|v| v as f64);
-    snapshot.five_hour_resets_at_ms = primary.and_then(|w| w.reset_at).map(|v| v * 1_000);
-    snapshot.seven_day_used_percent = secondary.and_then(|w| w.used_percent).map(|v| v as f64);
-    snapshot.seven_day_resets_at_ms = secondary.and_then(|w| w.reset_at).map(|v| v * 1_000);
-    snapshot.credits_balance = parsed
-        .credits
-        .as_ref()
-        .and_then(|c| c.balance.as_ref())
-        .map(|v| v.as_str().map(ToString::to_string).unwrap_or_else(|| v.to_string()));
-    snapshot.credits_unlimited = parsed.credits.as_ref().and_then(|c| c.unlimited).unwrap_or(false);
-    snapshot
+    Ok(snapshot)
 }
 
 // ── Claude Code ──────────────────────────────────────────────────────
 
-#[derive(Debug, serde::Deserialize)]
-struct ClaudeOauthUsageResponse {
-    five_hour: Option<ClaudeOauthWindow>,
-    seven_day: Option<ClaudeOauthWindow>,
+#[derive(Debug, PartialEq)]
+struct ClaudeLogin {
+    token: String,
+    plan: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct ClaudeOauthWindow {
-    /// Already a percentage in 0..=100 (verified against a live response).
-    utilization: Option<f64>,
-    resets_at: Option<String>,
+/// Reads the login the Claude CLI keeps in `.credentials.json`.
+///
+/// Code Bar never refreshes the token: the refresh token is single-use, so doing that
+/// here could log the CLI out. An expired one is reported instead.
+fn parse_claude_login(credentials: &Value, now: i64) -> Result<ClaudeLogin, UsageError> {
+    let oauth = credentials.get("claudeAiOauth");
+    let field = |name: &str| {
+        oauth
+            .and_then(|oauth| oauth.get(name))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    };
+    let token = field("accessToken").ok_or_else(|| UsageError::new("noCredentials"))?;
+    let expires_at = oauth
+        .and_then(|oauth| oauth.get("expiresAt"))
+        .and_then(Value::as_i64);
+    if expires_at.is_some_and(|expires_at| expires_at <= now) {
+        return Err(UsageError::new("tokenExpired"));
+    }
+    Ok(ClaudeLogin {
+        token,
+        plan: field("subscriptionType"),
+    })
 }
 
-/// Read the OAuth access token the Claude CLI stores in `~/.claude/.credentials.json`.
-fn read_claude_oauth_token() -> Option<String> {
-    let path = crate::util::resolve_provider_file_path("claude-code", "", ".credentials.json")?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    value
-        .get("claudeAiOauth")?
-        .get("accessToken")?
-        .as_str()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(ToString::to_string)
-}
-
-/// Query the OAuth usage endpoint the Claude CLI itself uses.
+/// Query the OAuth usage endpoint the Claude CLI itself uses. It costs no tokens.
 ///
 /// Verified on 2026-09-12 against Claude Code 2.1.269 and a live `max` subscription:
-/// `GET https://api.anthropic.com/api/oauth/usage` with a bearer token from
-/// `~/.claude/.credentials.json` returns 200 with `five_hour` / `seven_day`
-/// objects carrying `utilization` (0..=100) and an RFC 3339 `resets_at`.
-/// The literal string `oauth/usage` is also present in the shipped CLI binary.
-/// Unlike the old `POST /v1/messages` probe this costs no tokens and works for
-/// subscription users, who never have `ANTHROPIC_API_KEY` set.
-fn fetch_claude_usage_via_oauth(token: &str) -> RunnerUsageSnapshot {
-    // Deliberately NOT honouring ANTHROPIC_BASE_URL here. That variable redirects
-    // model inference at an OpenAI-compatible proxy (e.g. a local relay on
-    // 127.0.0.1). This endpoint is an Anthropic *account* API tied to the user's
-    // OAuth session, which such proxies do not implement — pointing at one just
-    // yields 404. The API-key path below still honours the override.
-    let endpoint = "https://api.anthropic.com/api/oauth/usage".to_string();
+/// the response has `five_hour` / `seven_day` objects carrying `utilization` (0..=100)
+/// and an RFC 3339 `resets_at`.
+///
+/// There is deliberately no fallback to `POST /v1/messages` for API-key users: that is
+/// a billable request, and API-key traffic carries no subscription limits anyway.
+fn fetch_claude_usage(now: i64) -> Result<RunnerUsageSnapshot, UsageError> {
+    let login = read_credentials("claude-code", ".credentials.json")
+        .and_then(|credentials| parse_claude_login(&credentials, now))
+        .map_err(|error| {
+            let has_api_key =
+                std::env::var("ANTHROPIC_API_KEY").is_ok_and(|key| !key.trim().is_empty());
+            if error.code == "noCredentials" && has_api_key {
+                UsageError::new("noSubscriptionLimits")
+            } else {
+                error
+            }
+        })?;
 
-    let client = match http_client() {
-        Ok(client) => client,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure("claude-code", "requestFailed", Some(err.to_string()))
-        }
-    };
-
-    let response = match client
-        .get(endpoint)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("Accept", "application/json")
-        .header("User-Agent", "Code-Bar")
-        .send()
-    {
-        Ok(response) => response,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure(
-                "claude-code",
-                "requestFailed",
-                Some(err.to_string()),
-            )
-        }
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let code = match status.as_u16() {
-            401 => "unauthorized",
-            429 => "rateLimited",
-            _ => "requestFailed",
-        };
-        // 429 时记录冷却截止时间：在此之前的刷新直接复用上一次快照，不再打这个
-        // 端点。否则每次重试都会把限流窗口继续往后续，用量卡片长期显示报错。
-        if status.as_u16() == 429 {
-            let retry_after_secs = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .unwrap_or(60)
-                .clamp(1, 3600) as i64
-                * 1000;
-            set_claude_cooldown_until(now_ms().saturating_add(retry_after_secs));
-        }
-        return RunnerUsageSnapshot::failure("claude-code", code, Some(status.to_string()));
-    }
-
-    let parsed: ClaudeOauthUsageResponse = match response.json() {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure(
-                "claude-code",
-                "responseUnreadable",
-                Some(err.to_string()),
-            )
-        }
-    };
-
-    let mut snapshot = RunnerUsageSnapshot::empty("claude-code", "oauth");
-    if let Some(window) = parsed.five_hour {
-        snapshot.five_hour_used_percent = window.utilization;
-        snapshot.five_hour_resets_at_ms =
-            window.resets_at.as_deref().and_then(parse_rfc3339_ms);
-    }
-    if let Some(window) = parsed.seven_day {
-        snapshot.seven_day_used_percent = window.utilization;
-        snapshot.seven_day_resets_at_ms =
-            window.resets_at.as_deref().and_then(parse_rfc3339_ms);
-    }
-    snapshot
+    // Deliberately NOT honouring ANTHROPIC_BASE_URL: it redirects model inference to a
+    // proxy, while this is an account API that such proxies do not implement.
+    let client = http_client().map_err(|err| UsageError::with_detail("requestFailed", err))?;
+    let body = request_usage(
+        client
+            .get("https://api.anthropic.com/api/oauth/usage")
+            .bearer_auth(&login.token)
+            .header("anthropic-beta", "oauth-2025-04-20"),
+    )?;
+    Ok(RunnerUsageSnapshot {
+        plan: login.plan,
+        ..parse_claude_usage(&body)?
+    })
 }
 
-/// Fallback for users authenticating with a raw API key instead of the CLI's OAuth
-/// session. This spends one minimal billable request to read the rate-limit response
-/// headers, so it only runs when no OAuth credentials exist.
-fn fetch_claude_usage_via_headers(api_key: &str) -> RunnerUsageSnapshot {
-    let base_url = std::env::var("ANTHROPIC_BASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "https://api.anthropic.com".to_string());
-    let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    let request = ClaudeMessageRequest {
-        model: "claude-haiku-4-5-20251001",
-        max_tokens: 1,
-        messages: [ClaudeMessage { role: "user", content: "hi" }],
+fn parse_claude_usage(body: &Value) -> Result<RunnerUsageSnapshot, UsageError> {
+    // A window is null while it does not apply to the plan.
+    let window = |value: &Value| {
+        let used = value.get("utilization")?.as_f64()?;
+        let resets_at = value
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_ms);
+        Some((used, resets_at))
     };
-
-    let client = match http_client() {
-        Ok(client) => client,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure(
-                "claude-code",
-                "requestFailed",
-                Some(err.to_string()),
-            )
-        }
-    };
-
-    let response = match client
-        .post(endpoint)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .json(&request)
-        .send()
-    {
-        Ok(response) => response,
-        Err(err) => {
-            return RunnerUsageSnapshot::failure(
-                "claude-code",
-                "requestFailed",
-                Some(err.to_string()),
-            )
-        }
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let code = if status.as_u16() == 401 { "unauthorized" } else { "requestFailed" };
-        return RunnerUsageSnapshot::failure("claude-code", code, Some(status.to_string()));
+    let five_hour = body.get("five_hour").and_then(window);
+    let seven_day = body.get("seven_day").and_then(window);
+    if five_hour.is_none() && seven_day.is_none() {
+        return Err(UsageError::new("responseUnreadable"));
     }
 
-    let mut snapshot = RunnerUsageSnapshot::empty("claude-code", "api-key");
-    // These unified headers describe subscription limits and are generally absent on
-    // API-key traffic, so the fields may legitimately stay None here.
-    snapshot.five_hour_used_percent =
-        parse_header_f64(&response, "anthropic-ratelimit-unified-5h-utilization").map(|v| v * 100.0);
-    snapshot.five_hour_resets_at_ms =
-        parse_header_f64(&response, "anthropic-ratelimit-unified-5h-reset").map(|v| (v * 1000.0) as i64);
-    snapshot.seven_day_used_percent =
-        parse_header_f64(&response, "anthropic-ratelimit-unified-7d-utilization").map(|v| v * 100.0);
-    snapshot.seven_day_resets_at_ms =
-        parse_header_f64(&response, "anthropic-ratelimit-unified-7d-reset").map(|v| (v * 1000.0) as i64);
+    let model_limits = ["opus", "sonnet"]
+        .into_iter()
+        .filter_map(|model| {
+            let (used_percent, resets_at_ms) =
+                body.get(format!("seven_day_{model}")).and_then(window)?;
+            Some(ModelUsageLimit {
+                model: model.to_string(),
+                used_percent,
+                resets_at_ms,
+            })
+        })
+        .collect();
 
-    if snapshot.five_hour_used_percent.is_none() && snapshot.seven_day_used_percent.is_none() {
-        snapshot.error_code = Some("noSubscriptionLimits".to_string());
-    }
-
-    snapshot
-}
-
-fn fetch_claude_usage() -> RunnerUsageSnapshot {
-    // 还在 429 冷却期内就别再打上游了，直接复用上一次的快照。
-    let cooldown_ms = claude_cooldown_remaining_ms();
-    if cooldown_ms > 0 {
-        if let Some(cached) = last_claude_snapshot() {
-            return cached;
-        }
-        return RunnerUsageSnapshot::failure(
-            "claude-code",
-            "rateLimited",
-            Some(format!("retry in {}s", cooldown_ms / 1000)),
-        );
-    }
-
-    if let Some(token) = read_claude_oauth_token() {
-        let snapshot = fetch_claude_usage_via_oauth(&token);
-        if snapshot.error_code.is_none() {
-            remember_claude_snapshot(&snapshot);
-        }
-        return snapshot;
-    }
-
-    let api_key = std::env::var("ANTHROPIC_API_KEY").ok().filter(|v| !v.trim().is_empty());
-    match api_key {
-        Some(api_key) => fetch_claude_usage_via_headers(&api_key),
-        None => RunnerUsageSnapshot::failure("claude-code", "noCredentials", None),
-    }
+    Ok(RunnerUsageSnapshot {
+        five_hour_used_percent: five_hour.map(|(used, _)| used),
+        five_hour_resets_at_ms: five_hour.and_then(|(_, resets_at)| resets_at),
+        seven_day_used_percent: seven_day.map(|(used, _)| used),
+        seven_day_resets_at_ms: seven_day.and_then(|(_, resets_at)| resets_at),
+        model_limits,
+        ..Default::default()
+    })
 }
 
 fn refresh_runner_usage_sync(runner_type: String) -> RunnerUsageSnapshot {
-    if runner_type.trim().to_ascii_lowercase() == "codex" {
-        fetch_codex_usage_via_http()
+    let now = now_ms();
+    let lock = |cache: &'static Mutex<UsageCache>| {
+        cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if runner_type.trim().eq_ignore_ascii_case("codex") {
+        lock(&CODEX_CACHE).refresh("codex", now, fetch_codex_usage)
     } else {
-        fetch_claude_usage()
+        lock(&CLAUDE_CACHE).refresh("claude-code", now, || fetch_claude_usage(now))
     }
 }
 
@@ -536,7 +486,113 @@ pub async fn refresh_runner_usage(runner_type: String) -> Result<RunnerUsageSnap
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rfc3339_ms;
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn good() -> Result<RunnerUsageSnapshot, UsageError> {
+        parse_claude_usage(&json!({
+            "five_hour": { "utilization": 12.5, "resets_at": "2026-09-12T20:50:00Z" },
+            "seven_day": { "utilization": 40, "resets_at": null },
+        }))
+    }
+
+    fn rate_limited(retry_after_ms: i64) -> UsageError {
+        UsageError {
+            retry_after_ms: Some(retry_after_ms),
+            ..UsageError::new("rateLimited")
+        }
+    }
+
+    #[test]
+    fn parses_windows_and_optional_model_limits() {
+        let snapshot = parse_claude_usage(&json!({
+            "five_hour": { "utilization": 12.5, "resets_at": "2026-09-12T20:50:00Z" },
+            "seven_day": null,
+            "seven_day_opus": { "utilization": 70.0, "resets_at": "2026-09-12T20:50:00Z" },
+            "seven_day_sonnet": null,
+            "limits": [{ "anything": true }],
+        }))
+        .unwrap();
+        assert_eq!(snapshot.five_hour_used_percent, Some(12.5));
+        assert_eq!(snapshot.five_hour_resets_at_ms, Some(1_789_246_200_000));
+        assert_eq!(snapshot.seven_day_used_percent, None);
+        assert_eq!(snapshot.model_limits.len(), 1);
+        assert_eq!(snapshot.model_limits[0].model, "opus");
+    }
+
+    #[test]
+    fn unknown_response_shapes_are_errors() {
+        for body in [
+            json!({}),
+            json!([]),
+            json!({ "five_hour": null, "seven_day": null }),
+            json!({ "five_hour": { "used": 3 } }),
+        ] {
+            assert_eq!(parse_claude_usage(&body).unwrap_err().code, "responseUnreadable");
+        }
+        assert_eq!(parse_codex_usage(json!({})).unwrap_err().code, "responseUnreadable");
+    }
+
+    #[test]
+    fn reads_login_and_detects_expiry() {
+        let credentials = |expires_at: i64| {
+            json!({ "claudeAiOauth": {
+                "accessToken": "token", "expiresAt": expires_at, "subscriptionType": "max",
+            }})
+        };
+        let login = parse_claude_login(&credentials(NOW + 1), NOW).unwrap();
+        assert_eq!(login.plan.as_deref(), Some("max"));
+        let code = |value: &Value| parse_claude_login(value, NOW).unwrap_err().code;
+        assert_eq!(code(&credentials(NOW)), "tokenExpired");
+        assert_eq!(code(&json!({})), "noCredentials");
+        assert_eq!(code(&json!({ "claudeAiOauth": { "accessToken": " " } })), "noCredentials");
+    }
+
+    #[test]
+    fn errors_keep_the_last_figures_with_their_age() {
+        let mut cache = UsageCache::default();
+        cache.refresh("claude-code", NOW, good);
+        for code in ["unauthorized", "tokenExpired", "requestFailed", "responseUnreadable"] {
+            let later = NOW + 10 * MINUTE_MS;
+            let snapshot = cache.refresh("claude-code", later, || Err(UsageError::new(code)));
+            assert!(snapshot.stale);
+            assert_eq!(snapshot.five_hour_used_percent, Some(12.5));
+            assert_eq!(snapshot.last_refreshed_at_ms, NOW);
+            assert_eq!(snapshot.error_code.as_deref(), Some(code));
+        }
+        let snapshot = cache.refresh("claude-code", NOW + 1, good);
+        assert!(!snapshot.stale && snapshot.error_code.is_none());
+    }
+
+    #[test]
+    fn logging_out_drops_the_last_figures() {
+        let mut cache = UsageCache::default();
+        cache.refresh("claude-code", NOW, good);
+        let snapshot =
+            cache.refresh("claude-code", NOW, || Err(UsageError::new("noCredentials")));
+        assert!(!snapshot.stale);
+        assert_eq!(snapshot.five_hour_used_percent, None);
+    }
+
+    #[test]
+    fn rate_limit_backs_off_for_at_least_five_minutes() {
+        let mut cache = UsageCache::default();
+        let first = cache.refresh("claude-code", NOW, || Err(rate_limited(0)));
+        assert_eq!(first.error_code.as_deref(), Some("rateLimitedNoData"));
+
+        let early = NOW + MIN_BACKOFF_MS - 1;
+        cache.refresh("claude-code", early, || panic!("must not ask during backoff"));
+        let after = cache.refresh("claude-code", NOW + MIN_BACKOFF_MS, good);
+        assert!(after.error_code.is_none());
+
+        let later = NOW + 2 * MIN_BACKOFF_MS;
+        let limited = cache.refresh("claude-code", later, || Err(rate_limited(i64::MAX)));
+        assert!(limited.stale);
+        assert_eq!(limited.error_code.as_deref(), Some("rateLimited"));
+        assert_eq!(cache.blocked_until_ms, later + MAX_BACKOFF_MS);
+    }
 
     #[test]
     fn parses_epoch() {

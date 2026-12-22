@@ -3,7 +3,7 @@ use std::path::Path;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
-use crate::session_lifecycle::{resolve_session_ids, HookSource, SessionRoutingHint};
+use crate::session_lifecycle::HookSource;
 
 fn extract_non_empty_string(value: Option<&Value>) -> Option<String> {
     value
@@ -101,45 +101,40 @@ fn extract_codex_session_id(json: &Value) -> Option<String> {
     )
 }
 
-fn resolve_provider_session_id(routing: &SessionRoutingHint, json: &Value) -> Option<String> {
-    match routing.source {
+/// The provider's own id of the conversation an event came from.
+///
+/// It later becomes `--resume <id>` on a command line, so anything outside a
+/// conservative character set is treated as missing.
+pub fn conversation_id(source: HookSource, json: &Value) -> Option<String> {
+    let id = match source {
         HookSource::ClaudeCode => extract_claude_session_id(json),
         HookSource::Codex => extract_codex_session_id(json),
+    }?;
+    let valid = id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    if !valid {
+        eprintln!("[provider-session] ignored an id with unexpected characters");
     }
+    valid.then_some(id)
 }
 
-pub fn emit_provider_session_bound(app: &AppHandle, routing: &SessionRoutingHint, json: &Value) {
-    let session_ids = resolve_session_ids(app, routing);
-    if session_ids.is_empty() {
-        return;
-    }
-
-    let Some(provider_session_id) = resolve_provider_session_id(routing, json) else {
-        return;
-    };
-    // provider session id 会作为 `--resume <id>` 进入命令行（Windows 上可能经由 cmd.exe），
-    // 只接受保守字符集，避免被注入元字符。
-    if provider_session_id.is_empty()
-        || !provider_session_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    {
-        eprintln!("[provider-session] 丢弃非法 provider_session_id: {provider_session_id}");
-        return;
-    }
-    let runner_type = routing.source.runner_type();
-    for session_id in session_ids {
-        eprintln!(
-            "[resume-bind:{runner_type}] code_bar_session={} provider_session={}",
-            session_id, provider_session_id
-        );
-        let _ = app.emit(
-            "provider-session-bound",
-            serde_json::json!({
-                "session_id": session_id,
-                "runner_type": runner_type,
-                "provider_session_id": provider_session_id,
-            }),
-        );
-    }
+/// Tells the UI which conversation to resume next time.
+///
+/// Only called once a conversation has done work: a fresh one, for example right after
+/// `/clear`, has no transcript yet and could not be resumed.
+pub fn emit_provider_session_bound(
+    app: &AppHandle,
+    source: HookSource,
+    session_id: &str,
+    provider_session_id: &str,
+) {
+    let _ = app.emit(
+        "provider-session-bound",
+        serde_json::json!({
+            "session_id": session_id,
+            "runner_type": source.runner_type(),
+            "provider_session_id": provider_session_id,
+        }),
+    );
 }

@@ -614,6 +614,10 @@ fn dispatch_output(
         );
 
         // 检测 CLI 状态特征
+        if crate::session_lifecycle::take_permission_prompt(session_id) {
+            stripper.clear();
+            last_status = 0;
+        }
         stripper.feed(&batch);
         let visible = String::from_utf8_lossy(stripper.visible());
         let new_status = if visible.contains("? for shortcuts") {
@@ -718,7 +722,12 @@ fn plan_launch(
     })
 }
 
-fn build_command(plan: &LaunchPlan, workdir: &str, env: Option<Vec<(String, String)>>) -> CommandBuilder {
+fn build_command(
+    plan: &LaunchPlan,
+    workdir: &str,
+    runner_type: &str,
+    env: Option<Vec<(String, String)>>,
+) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(&plan.program);
     cmd.args(&plan.args);
     cmd.cwd(workdir);
@@ -765,6 +774,9 @@ fn build_command(plan: &LaunchPlan, workdir: &str, env: Option<Vec<(String, Stri
     // 生成失败时不注入：监听端会因此拒绝全部请求（fail closed）。
     if let Some(token) = crate::hook_auth::run_token() {
         cmd.env(crate::hook_auth::HOOK_TOKEN_ENV, token);
+    }
+    if let Some(address) = crate::hooks::listener_address(runner_type) {
+        cmd.env(crate::hooks::HOOK_ADDRESS_ENV, address);
     }
     cmd
 }
@@ -836,12 +848,13 @@ pub async fn start_pty_session(
             });
 
         let plan = plan_launch(&resolve_command_path(&command), &args, prompt.as_deref())?;
+        let command = build_command(&plan, &workdir, &runner_type, env);
         let generation = registry.launch(
             emit,
             LaunchSpec {
                 session_id,
                 runner_type,
-                command: build_command(&plan, &workdir, env),
+                command,
                 workdir,
                 cols,
                 rows,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppI18n } from "../../i18n";
 import { SettingsSection, ToggleRow } from "./controls";
+import { IntegrationHealth } from "./IntegrationHealth";
 
 export function IntegrationSettings() {
   const { t } = useAppI18n();
@@ -23,23 +24,26 @@ export function IntegrationSettings() {
     setError(null);
     try {
       await invoke<string>("set_notifications_and_hooks_enabled", { enabled: next });
-      await refresh();
     } catch (reason) {
       setError(String(reason));
     } finally {
+      await refresh().catch(() => {});
       setBusy(false);
     }
   };
 
   return (
-    <SettingsSection title={t("common.notification")}>
-      <ToggleRow
-        label={t("common.notification")}
-        value={enabled ?? false}
-        disabled={busy || enabled === null}
-        onChange={(next) => void handleChange(next)}
-      />
-      {error && <div role="alert" style={{ paddingBottom: 10, fontSize: 12, color: "var(--ci-red)" }}>{error}</div>}
-    </SettingsSection>
+    <div>
+      <SettingsSection title={t("common.notification")}>
+        <ToggleRow
+          label={t("common.notification")}
+          value={enabled ?? false}
+          disabled={busy || enabled === null}
+          onChange={(next) => void handleChange(next)}
+        />
+        {error && <div role="alert" style={{ paddingBottom: 10, fontSize: 12, color: "var(--ci-red)" }}>{error}</div>}
+      </SettingsSection>
+      <IntegrationHealth enabled={enabled ?? undefined} />
+    </div>
   );
 }

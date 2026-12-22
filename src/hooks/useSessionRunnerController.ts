@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useAppI18n } from "../i18n";
 import { resolvePermissionMode, useSessionStore, type PermissionMode } from "../store/sessionStore";
 import { useSettingsStore, type RunnerType } from "../store/settingsStore";
 import {
@@ -52,7 +51,6 @@ export function useSessionRunnerController({
   sessionId: string;
   isOpen: boolean;
 }) {
-  const { t } = useAppI18n();
   const session = useSessionStore((s) => s.sessions.find((x) => x.id === sessionId));
   const worktreeReady = useSessionStore((s) => s.worktreeReadyIds.has(sessionId));
   const updateSession = useSessionStore((s) => s.updateSession);
@@ -147,8 +145,11 @@ export function useSessionRunnerController({
   }, [sessionId, queuePrompt]);
 
   const handlePtyReady = useCallback((promptDelivered: boolean) => {
-    if (!promptDelivered && launch?.prompt) queuePrompt(launch.prompt);
-  }, [launch, queuePrompt]);
+    if (promptDelivered || !launch?.prompt) return;
+    queuePrompt(launch.prompt);
+    // 指令还没开始执行，CLI 首次就绪时不应提示任务已完成
+    updateSession(sessionId, { status: "idle" });
+  }, [launch, queuePrompt, sessionId, updateSession]);
 
   // 没送达的指令退回输入框，不会发给已经退出的进程
   const handlePtyExit = useCallback(() => {
@@ -162,32 +163,11 @@ export function useSessionRunnerController({
     updateSession(sessionId, { status: "error" });
   }, [launch, sessionId, updateSession]);
 
-  const handlePtyWaiting = useCallback(() => {
-    if (queuedPromptRef.current) {
-      sendQueuedPrompt();
-      return;
-    }
-    const current = findSession(sessionId);
-    if (!current || current.status === "waiting") return;
-    updateSession(sessionId, { status: "waiting" });
-    // 恢复会话后首次就绪并不代表完成了任务
-    if (current.status !== "running") return;
-    invoke("send_notification", {
-      title: t("notifications.codeBarTitle"),
-      body: t("session.waitingNextStepNotification", {
-        task: current.currentTask.slice(0, 40) || t("session.genericTask"),
-      }),
-      sessionId,
-    }).catch(() => {});
-  }, [sendQueuedPrompt, sessionId, t, updateSession]);
-
-  const handlePtyRunning = useCallback(() => {
-    updateSession(sessionId, { status: "running" });
-  }, [sessionId, updateSession]);
-
-  const handlePtyError = useCallback((error: string) => {
-    updateSession(sessionId, { status: "error", currentTask: error });
-  }, [sessionId, updateSession]);
+  // CLI 回到输入框时发送排队的指令；权限提示期间不能往终端里输入
+  const readyForPrompt = session?.status === "waiting" && session.waitingReason !== "permission";
+  useEffect(() => {
+    if (readyForPrompt && queuedPrompt) sendQueuedPrompt();
+  }, [readyForPrompt, queuedPrompt, sendQueuedPrompt]);
 
   // ── 用户操作 ──────────────────────────────────────────────
   const handleSubmitDraft = useCallback(() => {
@@ -280,9 +260,6 @@ export function useSessionRunnerController({
     handlePtyReady,
     handlePtyExit,
     handleLaunchFailed,
-    handlePtyWaiting,
-    handlePtyRunning,
-    handlePtyError,
     handleSubmitDraft,
     handleResume,
     handleRestart,

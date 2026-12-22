@@ -32,10 +32,6 @@ interface Props {
   onReady?: (promptDelivered: boolean) => void; // PTY 进程启动成功
   onLaunchFailed?: () => void;
   onExit?: () => void;
-  onWaiting?: () => void; // CLI 完成任务、等待下一条 query 时回调
-  onRunning?: () => void; // CLI 开始处理 query 时回调
-  onError?: (error: string) => void; // API 错误中断回调
-  onNotification?: (title: string, message: string, notification_type: string) => void; // CLI hook 通知回调
   /// 退出后显示在终端下方的操作；缺省为一个「重新启动」按钮
   exitActions?: ReactNode;
 }
@@ -221,10 +217,6 @@ export function PtyTerminal({
   onReady,
   onLaunchFailed,
   onExit,
-  onWaiting,
-  onRunning,
-  onError,
-  onNotification,
   exitActions,
 }: Props) {
   const { t } = useAppI18n();
@@ -258,8 +250,8 @@ export function PtyTerminal({
   const [searchResult, setSearchResult] = useState<{ index: number; count: number }>({ index: -1, count: 0 });
 
   // 用 ref 保存最新的 props，避免加入依赖导致重启进程或重复注册监听
-  const latest = useRef({ t, command, args, workdir, prompt, env, onReady, onLaunchFailed, onExit, onWaiting, onRunning, onError, onNotification });
-  latest.current = { t, command, args, workdir, prompt, env, onReady, onLaunchFailed, onExit, onWaiting, onRunning, onError, onNotification };
+  const latest = useRef({ t, command, args, workdir, prompt, env, onReady, onLaunchFailed, onExit });
+  latest.current = { t, command, args, workdir, prompt, env, onReady, onLaunchFailed, onExit };
 
   // 读取当前主题
   const theme = useSettingsStore((s) => s.settings.theme);
@@ -498,51 +490,11 @@ export function PtyTerminal({
       }
     );
 
-    // CLI 完成任务，等待下一条 query（检测到 "? for shortcuts"）
-    const u3 = listen<{ session_id: string }>(
-      "pty-waiting",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        latest.current.onWaiting?.();
-      }
-    );
-
-    // CLI 开始处理 query（检测到 "esc to interrupt"）
-    const u4 = listen<{ session_id: string }>(
-      "pty-running",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        latest.current.onRunning?.();
-      }
-    );
-
-    // API 错误中断（如 Claude StopFailure hook）
-    const u5 = listen<{ session_id: string; error: string }>(
-      "pty-error",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        latest.current.onError?.(payload.error);
-      }
-    );
-
-    // CLI hook: Notification（当前主要来自 Claude，需要用户确认/输入）
-    const u6 = listen<{ session_id: string; title: string; message: string; notification_type: string }>(
-      "pty-notification",
-      ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        latest.current.onNotification?.(payload.title, payload.message, payload.notification_type);
-      }
-    );
-
-    listenersReadyRef.current = Promise.allSettled([u1, u2, u3, u4, u5, u6]);
+    listenersReadyRef.current = Promise.allSettled([u1, u2]);
 
     return () => {
       u1.then((f) => f()).catch(() => {});
       u2.then((f) => f()).catch(() => {});
-      u3.then((f) => f()).catch(() => {});
-      u4.then((f) => f()).catch(() => {});
-      u5.then((f) => f()).catch(() => {});
-      u6.then((f) => f()).catch(() => {});
     };
   }, [sessionId, markExited]);
 

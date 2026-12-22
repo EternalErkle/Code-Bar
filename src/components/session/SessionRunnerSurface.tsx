@@ -127,9 +127,6 @@ export function SessionRunnerSurface({
               onReady={controller.handlePtyReady}
               onLaunchFailed={controller.handleLaunchFailed}
               onExit={controller.handlePtyExit}
-              onWaiting={controller.handlePtyWaiting}
-              onRunning={controller.handlePtyRunning}
-              onError={controller.handlePtyError}
               exitActions={
                 <>
                   <PermissionModeDropdown value={controller.permissionMode} onChange={controller.setPermissionMode} />

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { deleteProjectContext } from "./projectContext";
 import { sanitizeRunnerConfig, useSettingsStore } from "../store/settingsStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
@@ -284,8 +285,10 @@ export async function removeSessions(
   return failures;
 }
 
-export async function removeWorkspaceEntry(workspace: Workspace): Promise<void> {
+export async function removeWorkspaceEntry(workspace: Workspace, deleteContext: boolean): Promise<void> {
   if (inTauri()) {
+    // First, so the project is still there to try again if its files cannot be deleted.
+    if (deleteContext) await deleteProjectContext(workspace.id);
     await invoke("mark_deleted_items", {
       sessionIds: [],
       workspaceIds: [],

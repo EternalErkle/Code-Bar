@@ -64,7 +64,7 @@ Code Bar 把每个任务放进独立 session 和 git worktree，让你能并行�
 
 ## 工作方式
 
-1. 添加一个或多个工作区。
+1. 添加一个或多个项目。
 2. 创建 session，并选择 Claude Code 或 Codex。
 3. 如果仓库支持，Code Bar 会为该 session 自动创建独立 git worktree。
 4. 启动 runner，在不离开应用的情况下查看终端输出、文件与 diff。
@@ -86,7 +86,7 @@ Code Bar 当前只支持这两个 runner：
 
 如果本机缺少对应 CLI，Code Bar 可以直接打开一键安装终端。
 
-### 第三步：添加工作区并启动 session
+### 第三步：添加项目并启动 session
 
 打开你的仓库，创建一个 session，让 Code Bar 为这个任务保持独立 worktree。
 

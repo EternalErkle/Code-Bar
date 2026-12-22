@@ -399,7 +399,7 @@ fn write_ui_state(app: &tauri::AppHandle, key: &str, value: &str) -> Result<(), 
 }
 
 /// Replace a file through a uniquely named sibling, so writers never share a temp file.
-fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "json.{}-{}.tmp",
@@ -414,7 +414,7 @@ fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
 }
 
 /// Move a damaged file aside so nothing overwrites it, and return its new path.
-fn quarantine_file(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn quarantine_file(path: &Path) -> std::io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())

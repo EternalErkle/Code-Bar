@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { motion, AnimatePresence } from "framer-motion";
+import { BookOpen } from "lucide-react";
 import { useAppI18n } from "../i18n";
 import {
   useWorkspaceStore,
@@ -13,10 +14,35 @@ import {
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
 import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
+import { ProjectPage } from "./projects/ProjectPage";
 
 // ── 常量 ─────────────────────────────────────────────────────
 const SUMMARY_ROW_H = 34;
 const EMPTY_SESSIONS: ClaudeSession[] = [];
+
+function OpenProjectButton({ onOpen }: { onOpen: () => void }) {
+  const { t } = useAppI18n();
+  return (
+    <button
+      type="button"
+      onClick={(e) => { e.stopPropagation(); onOpen(); }}
+      title={t("projects.open")}
+      aria-label={t("projects.open")}
+      style={{
+        display: "flex",
+        background: "transparent",
+        border: "none",
+        color: "var(--ci-text-muted)",
+        cursor: "pointer",
+        padding: "3px 4px",
+        borderRadius: 4,
+        flexShrink: 0,
+      }}
+    >
+      <BookOpen size={12} />
+    </button>
+  );
+}
 
 // ── 新建 Workspace 内联表单 ───────────────────────────────────
 function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
@@ -213,11 +239,12 @@ function NewWorkspaceForm({ onDone }: { onDone: () => void }) {
 
 // ── 单张 Workspace 卡片（展开状态） ──────────────────────────
 function WorkspaceCardExpanded({
-  ws, isActive, onClick, onRemove,
+  ws, isActive, onClick, onOpen, onRemove,
 }: {
   ws: Workspace;
   isActive: boolean;
   onClick: () => void;
+  onOpen: () => void;
   onRemove: () => void;
 }) {
   const { t } = useAppI18n();
@@ -346,6 +373,7 @@ function WorkspaceCardExpanded({
         pointerEvents: showActions ? "auto" : "none",
         transition: "opacity 0.12s",
       }}>
+        <OpenProjectButton onOpen={onOpen} />
         <button
           onClick={(e) => { e.stopPropagation(); onRemove(); }}
           title={t("workspace.removeWorkspace")}
@@ -372,12 +400,14 @@ function WorkspaceStackCollapsed({
   onHoverStart,
   onHoverEnd,
   onClick,
+  onOpen,
 }: {
   workspaces: Workspace[];
   activeId: string | null;
   onHoverStart: () => void;
   onHoverEnd: () => void;
   onClick: () => void;
+  onOpen: (id: string) => void;
 }) {
   const sorted = [...workspaces].sort((a, b) => a.order - b.order);
   const top = sorted[0];
@@ -442,6 +472,8 @@ function WorkspaceStackCollapsed({
           </div>
         </div>
 
+        <OpenProjectButton onOpen={() => onOpen(top.id)} />
+
         {sorted.length > 1 && (
           <span style={{
             fontSize: 8.5,
@@ -473,6 +505,7 @@ export function WorkspaceStack() {
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const bringToFront = useWorkspaceStore((s) => s.bringToFront);
   const [workspaceToRemove, setWorkspaceToRemove] = useState<Workspace | null>(null);
+  const [openProjectId, setOpenProjectId] = useState<string | null>(null);
   const sorted = useWorkspacesSorted();
 
   const [expanded, setExpanded] = useState(false);
@@ -568,7 +601,7 @@ export function WorkspaceStack() {
           fontSize: 11, color: "var(--ci-text-dim)", fontWeight: 700,
           letterSpacing: "0.08em", textTransform: "uppercase",
         }}>
-          Workspace
+          {t("workspace.title")}
         </span>
         <div style={{ display: "flex", gap: 6 }}>
           {workspaces.length > 1 && (
@@ -636,6 +669,10 @@ export function WorkspaceStack() {
         />
       )}
 
+      {openProjectId && (
+        <ProjectPage key={openProjectId} projectId={openProjectId} onClose={() => setOpenProjectId(null)} />
+      )}
+
       {/* ── 新建表单 ── */}
       <AnimatePresence>
         {showForm && (
@@ -681,6 +718,7 @@ export function WorkspaceStack() {
                   }
                   setExpanded(false);
                 }}
+                onOpen={() => setOpenProjectId(ws.id)}
                 onRemove={() => setWorkspaceToRemove(ws)}
               />
             ))}
@@ -711,6 +749,7 @@ export function WorkspaceStack() {
               onClick={() => {
                 if (sorted.length > 1) setExpanded(true);
               }}
+              onOpen={setOpenProjectId}
             />
           </motion.div>
         )}

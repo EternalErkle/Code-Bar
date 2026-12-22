@@ -6,11 +6,13 @@ import { ensureI18n } from "./i18n/config";
 import { resolveEffectiveLocale } from "./i18n/locale";
 import { useSettingsStore } from "./store/settingsStore";
 import { bootstrapPersistState } from "./store/persistStorage";
+import { startEditorServices } from "./services/editorLifecycle";
 
 async function main() {
   await bootstrapPersistState();
   const locale = resolveEffectiveLocale(useSettingsStore.getState().settings.locale);
   await ensureI18n(locale);
+  startEditorServices();
 
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>

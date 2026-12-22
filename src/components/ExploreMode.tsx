@@ -1,7 +1,9 @@
-import { Component, type ReactNode } from "react";
+import { Component, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useAppI18n } from "../i18n";
 import { type ClaudeSession } from "../store/sessionStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import { ExplorerPane } from "./explore/ExplorerPane";
+import { SearchPane } from "./explore/SearchPane";
 import { EditorSplitHost } from "./editor/EditorSplitHost";
 
 class ExploreErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
@@ -75,6 +77,11 @@ function EmptyEditorState({ message }: { message: string }) {
   );
 }
 
+/// Esc 在这里表示取消搜索框、菜单或拖拽，不应冒泡到全局处理而离开当前视图。
+function keepEscapeLocal(event: ReactKeyboardEvent) {
+  if (event.key === "Escape") event.stopPropagation();
+}
+
 export function ExploreSidebar({
   session,
   onRefreshDiff,
@@ -83,16 +90,21 @@ export function ExploreSidebar({
   onRefreshDiff: (sessionId?: string | null, options?: { reloadExplorer?: boolean }) => void;
 }) {
   const { t } = useAppI18n();
+  const explorerView = useWorkbenchStore((s) => s.explorerView);
   return (
     <ExploreErrorBoundary>
-      <div style={{
+      <div onKeyDown={keepEscapeLocal} style={{
         width: "100%",
         height: "100%",
         minHeight: 0,
         background: "transparent",
         borderInlineEnd: "1px solid var(--ci-toolbar-border)",
       }}>
-        {session ? <ExplorerPane session={session} onRefreshDiff={onRefreshDiff} /> : <EmptyEditorState message={t("explorer.enterExplorer")} />}
+        {!session
+          ? <EmptyEditorState message={t("explorer.enterExplorer")} />
+          : explorerView === "search"
+          ? <SearchPane key={session.id} sessionId={session.id} />
+          : <ExplorerPane key={session.id} session={session} onRefreshDiff={onRefreshDiff} />}
       </div>
     </ExploreErrorBoundary>
   );
@@ -107,7 +119,7 @@ export function ExploreEditor({
 }) {
   return (
     <ExploreErrorBoundary>
-      <div style={{
+      <div onKeyDown={keepEscapeLocal} style={{
         width: "100%",
         height: "100%",
         minHeight: 0,

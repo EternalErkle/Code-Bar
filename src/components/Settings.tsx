@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { type LocaleSetting, useAppI18n } from "../i18n";
 import { useSettingsStore, type ThemeMode, type SplitWidgetCanvasItem, isGlassTheme } from "../store/settingsStore";
+import { WorktreeLocationSetting } from "./settings/WorktreeLocationSetting";
 
 const C = {
   surface: "var(--ci-surface)",
@@ -491,6 +492,7 @@ function SystemTab() {
           />
         </div>
       </div>
+      <WorktreeLocationSetting />
     </div>
   );
 }

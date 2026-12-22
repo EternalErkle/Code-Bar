@@ -9,14 +9,36 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use crate::runtime_scope::{session_worktree_base, ui_state_namespace_dir};
-use crate::util::{background_command, home_dir, normalize_expanded_path};
+use crate::git::worktree::{current_branch, default_base_branch, is_linked_worktree_of};
+use crate::runtime_scope::{known_worktree_dirs, ui_state_namespace_dir};
+use crate::util::{home_dir, normalize_expanded_path};
 
 const UI_STATE_DIR: &str = "ui-state";
 const DELETED_UI_STATE_KEY: &str = "code-bar-deleted-items";
 const RECOVERY_BINDINGS_KEY: &str = "code-bar-recovery-bindings";
 const SESSION_ID_STATE_KEY: &str = "code-bar-session-id-state";
-static SESSION_ID_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Held by every command that reads a state file and writes it back, and by plain writes.
+static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Damaged state files set aside since launch, until the UI collects them.
+static STATE_NOTICES: std::sync::Mutex<Vec<StateNotice>> = std::sync::Mutex::new(Vec::new());
+
+/// Added to the session id floor after a state file was lost: ids it recorded are unknown,
+/// and reusing one would attach a new session to an old conversation.
+const LOST_STATE_ID_MARGIN: u64 = 1000;
+
+fn lock_state() -> std::sync::MutexGuard<'static, ()> {
+    STATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateNotice {
+    key: String,
+    /// Where the damaged file was kept.
+    path: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +69,22 @@ pub struct RecoveredSession {
     base_branch: Option<String>,
     worktree_path: Option<String>,
     provider_session_id: Option<String>,
+    repo_path: Option<String>,
+    #[serde(flatten)]
+    isolation: IsolationRecord,
+}
+
+/// How a session is separated from the main checkout, and what Code Bar may delete with it.
+/// Empty fields mean "not recorded"; the frontend then derives them from the paths.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolationRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owns_worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owns_branch: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,16 +140,34 @@ pub struct DeleteWorkspaceInput {
     path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Everything needed to rebuild a session when the UI state is lost.
+/// Writers may know only part of it; `merged_over` keeps the rest.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RecoveryBinding {
+pub struct RecoveryBinding {
     session_id: String,
     runner_type: String,
+    /// Empty until the CLI reports its conversation.
+    #[serde(default)]
     provider_session_id: String,
     #[serde(default)]
     worktree_path: Option<String>,
     #[serde(default)]
     updated_at_ms: u64,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    base_branch: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    name_is_custom: bool,
+    #[serde(flatten)]
+    isolation: IsolationRecord,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,7 +196,7 @@ impl RecoveryBinding {
         let session_id = self.session_id.trim().to_string();
         let runner_type = self.runner_type.trim().to_string();
         let provider_session_id = self.provider_session_id.trim().to_string();
-        if session_id.is_empty() || runner_type.is_empty() || provider_session_id.is_empty() {
+        if session_id.is_empty() || runner_type.is_empty() {
             return None;
         }
 
@@ -158,7 +214,34 @@ impl RecoveryBinding {
             } else {
                 self.updated_at_ms
             },
+            workspace_id: normalize_optional_string(self.workspace_id),
+            repo_path: normalize_optional_string(self.repo_path),
+            workdir: normalize_optional_string(self.workdir),
+            base_branch: normalize_optional_string(self.base_branch),
+            name: normalize_optional_string(self.name),
+            ..self
         })
+    }
+
+    /// Fill fields this writer did not know from the stored binding.
+    fn merged_over(mut self, stored: RecoveryBinding) -> Self {
+        // A conversation id is meaningless to another runner.
+        if self.provider_session_id.is_empty() && self.runner_type == stored.runner_type {
+            self.provider_session_id = stored.provider_session_id;
+        }
+        if self.name.is_none() {
+            self.name = stored.name;
+            self.name_is_custom = stored.name_is_custom;
+        }
+        self.worktree_path = self.worktree_path.or(stored.worktree_path);
+        self.workspace_id = self.workspace_id.or(stored.workspace_id);
+        self.repo_path = self.repo_path.or(stored.repo_path);
+        self.workdir = self.workdir.or(stored.workdir);
+        self.base_branch = self.base_branch.or(stored.base_branch);
+        if self.isolation == IsolationRecord::default() {
+            self.isolation = stored.isolation;
+        }
+        self
     }
 }
 
@@ -293,7 +376,7 @@ fn ui_state_file(app: &tauri::AppHandle, key: &str) -> Result<PathBuf, String> {
             }
             state_dir.join(format!("{sanitized}.json"))
         })
-        .map_err(|e| format!("无法解析 UI 状态目录: {e}"))
+        .map_err(|e| format!("app data folder: {e}"))
 }
 
 fn read_ui_state(app: &tauri::AppHandle, key: &str) -> Result<Option<String>, String> {
@@ -301,7 +384,7 @@ fn read_ui_state(app: &tauri::AppHandle, key: &str) -> Result<Option<String>, St
     match fs::read_to_string(&path) {
         Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("读取 {} 失败: {e}", path.display())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -309,12 +392,62 @@ fn write_ui_state(app: &tauri::AppHandle, key: &str, value: &str) -> Result<(), 
     let path = ui_state_file(app, key)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("创建 UI 状态目录 {} 失败: {e}", parent.display()))?;
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
     }
 
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, value).map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败: {e}", path.display()))
+    write_atomically(&path, value)
+}
+
+/// Replace a file through a uniquely named sibling, so writers never share a temp file.
+fn write_atomically(path: &Path, value: &str) -> Result<(), String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "json.{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = fs::write(&tmp, value).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Move a damaged file aside so nothing overwrites it, and return its new path.
+fn quarantine_file(path: &Path) -> std::io::Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let target = path.with_extension(format!("corrupt-{stamp}.json"));
+    fs::rename(path, &target)?;
+    Ok(target)
+}
+
+/// Read and parse a state file. A damaged file is set aside and reported as absent, with
+/// `true` as the second value, so one bad file cannot block the app.
+fn read_parsed<T: serde::de::DeserializeOwned>(
+    app: &tauri::AppHandle,
+    key: &str,
+) -> Result<(Option<T>, bool), String> {
+    let Some(content) = read_ui_state(app, key)? else {
+        return Ok((None, false));
+    };
+    let error = match serde_json::from_str(&content) {
+        Ok(value) => return Ok((Some(value), false)),
+        Err(error) => error,
+    };
+    let path = ui_state_file(app, key)?;
+    let kept = quarantine_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("[ui-state] {key} is damaged ({error}), kept as {}", kept.display());
+    STATE_NOTICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(StateNotice {
+            key: key.to_string(),
+            path: kept.to_string_lossy().to_string(),
+        });
+    Ok((None, true))
 }
 
 fn remove_ui_state_file(app: &tauri::AppHandle, key: &str) -> Result<(), String> {
@@ -322,53 +455,40 @@ fn remove_ui_state_file(app: &tauri::AppHandle, key: &str) -> Result<(), String>
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删除 {} 失败: {e}", path.display())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 fn read_deleted_ui_state(app: &tauri::AppHandle) -> Result<DeletedUiState, String> {
-    let Some(content) = read_ui_state(app, DELETED_UI_STATE_KEY)? else {
-        return Ok(DeletedUiState::default());
-    };
-
-    serde_json::from_str::<DeletedUiState>(&content)
-        .map(normalize_deleted_ui_state)
-        .map_err(|e| format!("解析已删除 UI 状态失败: {e}"))
+    Ok(normalize_deleted_ui_state(
+        read_parsed(app, DELETED_UI_STATE_KEY)?.0.unwrap_or_default(),
+    ))
 }
 
 fn write_deleted_ui_state(app: &tauri::AppHandle, state: &DeletedUiState) -> Result<(), String> {
     let payload = serde_json::to_string(&normalize_deleted_ui_state(state.clone()))
-        .map_err(|e| format!("序列化已删除 UI 状态失败: {e}"))?;
+        .map_err(|e| e.to_string())?;
     write_ui_state(app, DELETED_UI_STATE_KEY, &payload)
 }
 
-fn read_recovery_bindings(app: &tauri::AppHandle) -> Result<Vec<RecoveryBinding>, String> {
-    let Some(content) = read_ui_state(app, RECOVERY_BINDINGS_KEY)? else {
-        return Ok(Vec::new());
-    };
-
-    serde_json::from_str::<Vec<RecoveryBinding>>(&content)
-        .map(|items| items.into_iter().filter_map(RecoveryBinding::normalized).collect())
-        .map_err(|e| format!("解析恢复绑定失败: {e}"))
+fn normalize_bindings(bindings: Vec<RecoveryBinding>) -> Vec<RecoveryBinding> {
+    bindings
+        .into_iter()
+        .filter_map(RecoveryBinding::normalized)
+        .collect()
 }
 
-fn read_session_id_state(app: &tauri::AppHandle) -> Result<SessionIdState, String> {
-    let Some(content) = read_ui_state(app, SESSION_ID_STATE_KEY)? else {
-        return Ok(SessionIdState::default());
-    };
-
-    serde_json::from_str::<SessionIdState>(&content)
-        .map(|state| SessionIdState {
-            next_session_id: state.next_session_id.max(default_next_session_id()),
-        })
-        .map_err(|e| format!("解析 session ID 状态失败: {e}"))
+fn read_recovery_bindings(app: &tauri::AppHandle) -> Result<Vec<RecoveryBinding>, String> {
+    Ok(normalize_bindings(
+        read_parsed(app, RECOVERY_BINDINGS_KEY)?.0.unwrap_or_default(),
+    ))
 }
 
 fn write_session_id_state(app: &tauri::AppHandle, state: &SessionIdState) -> Result<(), String> {
     let payload = serde_json::to_string(&SessionIdState {
         next_session_id: state.next_session_id.max(default_next_session_id()),
     })
-    .map_err(|e| format!("序列化 session ID 状态失败: {e}"))?;
+    .map_err(|e| e.to_string())?;
     write_ui_state(app, SESSION_ID_STATE_KEY, &payload)
 }
 
@@ -378,19 +498,33 @@ fn write_recovery_bindings(app: &tauri::AppHandle, bindings: &[RecoveryBinding])
     }
 
     let payload = serde_json::to_string(bindings)
-        .map_err(|e| format!("序列化恢复绑定失败: {e}"))?;
+        .map_err(|e| e.to_string())?;
     write_ui_state(app, RECOVERY_BINDINGS_KEY, &payload)
 }
 
-fn upsert_recovery_binding(app: &tauri::AppHandle, binding: RecoveryBinding) -> Result<(), String> {
-    let Some(binding) = binding.normalized() else {
-        return Ok(());
+fn merge_binding(bindings: &mut Vec<RecoveryBinding>, binding: RecoveryBinding) {
+    let Some(mut binding) = binding.normalized() else {
+        return;
     };
-
-    let mut bindings = read_recovery_bindings(app)?;
-    bindings.retain(|entry| entry.session_id != binding.session_id);
+    if let Some(index) = bindings
+        .iter()
+        .position(|entry| entry.session_id == binding.session_id)
+    {
+        binding = binding.merged_over(bindings.swap_remove(index));
+    }
     bindings.push(binding);
     bindings.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+}
+
+/// Caller holds the state lock.
+fn upsert_recovery_bindings(
+    app: &tauri::AppHandle,
+    updates: Vec<RecoveryBinding>,
+) -> Result<(), String> {
+    let mut bindings = read_recovery_bindings(app)?;
+    for update in updates {
+        merge_binding(&mut bindings, update);
+    }
     write_recovery_bindings(app, &bindings)
 }
 
@@ -416,45 +550,6 @@ fn modified_millis(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn default_base_branch(repo_root: &Path) -> Option<String> {
-    for candidate in ["main", "master"] {
-        let Ok(output) = background_command("git")
-            .current_dir(repo_root)
-            .args(["rev-parse", "--verify", candidate])
-            .output()
-        else {
-            continue;
-        };
-
-        if output.status.success() {
-            return Some(candidate.to_string());
-        }
-    }
-
-    None
-}
-
-fn current_branch(path: &Path) -> Option<String> {
-    let Ok(output) = background_command("git")
-        .current_dir(path)
-        .args(["branch", "--show-current"])
-        .output()
-    else {
-        return None;
-    };
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch)
-    }
-}
-
 fn normalize_task_title(
     locale: crate::i18n::AppLocale,
     task: &str,
@@ -470,16 +565,6 @@ fn normalize_task_title(
         format!("{}…", chars[..24].iter().collect::<String>())
     } else {
         trimmed.to_string()
-    }
-}
-
-fn select_newer_hint(current: &mut Option<RecoveryHint>, candidate: RecoveryHint) {
-    if current
-        .as_ref()
-        .map(|existing| existing.modified_at_ms < candidate.modified_at_ms)
-        .unwrap_or(true)
-    {
-        *current = Some(candidate);
     }
 }
 
@@ -511,60 +596,78 @@ struct ClaudeHistoryIndex {
     project_dirs: Vec<(String, PathBuf)>,
 }
 
-/// True when `name` ends with `suffix` at a path-segment boundary.
+/// Claude names a project directory after the folder path, with every character that is not
+/// an ASCII letter or digit replaced by `-`.
+fn claude_project_dir_name(folder: &Path) -> String {
+    folder
+        .to_string_lossy()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
+}
+
+/// True when the Claude project directory `name` belongs to this session's own worktree.
 ///
-/// Claude encodes project directories by replacing path separators with `-`, so
-/// a worktree at `.../session-1` becomes `...-session-1`. Matching with a plain
-/// `ends_with` also accepts `...-session-11`, binding a session to an unrelated
-/// conversation.
-fn claude_dir_matches_session(name: &str, suffix: &str) -> bool {
-    let Some(head) = name.strip_suffix(suffix) else {
-        return false;
-    };
-    // Either the whole name is the suffix, or the character before it is the
-    // separator Claude uses for path components.
-    head.is_empty() || head.ends_with('-')
+/// The full encoded path identifies it. Worktrees with the old `session-<id>` folder name
+/// also match by that last segment, because they may have been moved to another drive since.
+/// The segment must be whole: a plain `ends_with` would let session 1 claim session 11.
+fn claude_dir_matches_session(name: &str, session_id: &str, worktree_path: &Path) -> bool {
+    let encoded = claude_project_dir_name(worktree_path);
+    if name.eq_ignore_ascii_case(&encoded) {
+        return true;
+    }
+    let folder = worktree_path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    numeric_session_id(&folder).as_deref() == Some(session_id)
+        && name
+            .strip_suffix(folder.as_str())
+            .is_some_and(|head| head.is_empty() || head.ends_with('-'))
+}
+
+fn first_claude_task(locale: crate::i18n::AppLocale, transcript: &Path) -> String {
+    fs::File::open(transcript)
+        .ok()
+        .and_then(|handle| {
+            BufReader::new(handle)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+                .find_map(|json| extract_claude_first_task(&json))
+        })
+        // 有些 Claude 会话在未成功发起首条 query 前也会落盘 session 文件。
+        // 这种场景下仍然应该可恢复，任务标题退化为通用文案。
+        .unwrap_or_else(|| crate::i18n::translate(locale, "session.continue_session", &[]))
 }
 
 #[cfg(test)]
 mod claude_dir_match_tests {
     use super::claude_dir_matches_session;
+    use std::path::Path;
 
     #[test]
-    fn matches_exact_session_segment() {
+    fn matches_the_encoded_folder_path() {
+        let folder = Path::new("C:/Users/me/GitHub/.code-bar-worktrees/login-fix");
         assert!(claude_dir_matches_session(
-            "C--Users-erelg-code-bar-worktrees-session-1",
-            "session-1"
+            "C--Users-me-GitHub--code-bar-worktrees-login-fix",
+            "9",
+            folder
         ));
+        // Same folder name in another place is another project.
+        assert!(!claude_dir_matches_session("D--work-login-fix", "9", folder));
     }
 
     #[test]
-    fn rejects_longer_session_id_with_shared_prefix() {
+    fn numbered_folder_still_matches_after_a_move() {
+        let folder = Path::new("D:/code-bar-worktrees/app-1234/session-1");
+        assert!(claude_dir_matches_session("C--old-worktrees-session-1", "1", folder));
         // The regression: session 1 must not bind to session 11 or 21.
-        assert!(!claude_dir_matches_session(
-            "C--Users-erelg-code-bar-worktrees-session-11",
-            "session-1"
-        ));
-        assert!(!claude_dir_matches_session(
-            "C--Users-erelg-code-bar-worktrees-session-21",
-            "session-1"
-        ));
-    }
-
-    #[test]
-    fn rejects_unrelated_directory() {
-        assert!(!claude_dir_matches_session(
-            "C--Users-erelg-Documents-GitHub-Code-Bar",
-            "session-1"
-        ));
-    }
-
-    #[test]
-    fn matches_multi_digit_session() {
-        assert!(claude_dir_matches_session(
-            "C--Users-erelg-worktrees-session-11",
-            "session-11"
-        ));
+        assert!(!claude_dir_matches_session("C--old-worktrees-session-11", "1", folder));
+        assert!(!claude_dir_matches_session("C--old-worktrees-session-21", "1", folder));
+        assert!(!claude_dir_matches_session("C--Users-me-Code-Bar", "1", folder));
+        // A custom name that looks like another session's number proves nothing.
+        assert!(!claude_dir_matches_session("C--old-worktrees-session-1", "9", folder));
     }
 }
 
@@ -592,77 +695,30 @@ impl ClaudeHistoryIndex {
         Self { project_dirs }
     }
 
+    /// Newest conversation held in the session's own worktree. Only meaningful for folders
+    /// that no other session uses.
     fn latest_hint(
         &self,
         locale: crate::i18n::AppLocale,
         session_id: &str,
+        worktree_path: &Path,
     ) -> Option<RecoveryHint> {
-        let suffix = format!("session-{session_id}");
-        let mut best: Option<RecoveryHint> = None;
+        let (modified_at_ms, transcript) = self
+            .project_dirs
+            .iter()
+            .filter(|(name, _)| claude_dir_matches_session(name, session_id, worktree_path))
+            .filter_map(|(_, path)| fs::read_dir(path).ok())
+            .flat_map(|files| files.flatten().map(|file| file.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+            .map(|path| (modified_millis(&path), path))
+            .max_by_key(|(modified, _)| *modified)?;
 
-        for (name, path) in &self.project_dirs {
-            // Must match a whole trailing path segment. A bare `ends_with` lets
-            // session 1 match `...session-11` / `...session-21`, so after a
-            // restart the newest of those unrelated transcripts wins and the
-            // session resumes someone else's conversation.
-            if !claude_dir_matches_session(name, &suffix) {
-                continue;
-            }
-
-            let Ok(files) = fs::read_dir(path) else {
-                continue;
-            };
-
-            for file in files.flatten() {
-                let file_path = file.path();
-                if file_path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                    continue;
-                }
-
-                let provider_session_id = file_path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if provider_session_id.is_empty() {
-                    continue;
-                }
-
-                let Ok(handle) = fs::File::open(&file_path) else {
-                    continue;
-                };
-                let reader = BufReader::new(handle);
-                let mut first_task = String::new();
-
-                for line in reader.lines().map_while(Result::ok) {
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) else {
-                        continue;
-                    };
-                    if let Some(task) = extract_claude_first_task(&json) {
-                        first_task = task;
-                        break;
-                    }
-                }
-
-                // 有些 Claude 会话在未成功发起首条 query 前也会落盘 session 文件。
-                // 这种场景下仍然应该可恢复，任务标题退化为通用文案。
-                if first_task.is_empty() {
-                    first_task = crate::i18n::translate(locale, "session.continue_session", &[]);
-                }
-
-                select_newer_hint(
-                    &mut best,
-                    RecoveryHint {
-                        runner_type: "claude-code".to_string(),
-                        provider_session_id,
-                        current_task: first_task,
-                        modified_at_ms: modified_millis(&file_path),
-                    },
-                );
-            }
-        }
-
-        best
+        Some(RecoveryHint {
+            runner_type: "claude-code".to_string(),
+            provider_session_id: transcript.file_stem()?.to_str()?.to_string(),
+            current_task: first_claude_task(locale, &transcript),
+            modified_at_ms,
+        })
     }
 
     /// Look up the transcript for one specific conversation id.
@@ -673,49 +729,22 @@ impl ClaudeHistoryIndex {
     fn hint_for_provider_session(
         &self,
         locale: crate::i18n::AppLocale,
-        session_id: &str,
         provider_session_id: &str,
     ) -> Option<RecoveryHint> {
-        let provider_session_id = provider_session_id.trim();
-        if provider_session_id.is_empty() {
-            return None;
-        }
-        let suffix = format!("session-{session_id}");
+        // Conversation ids are unique, so the folder they ran in does not matter.
+        let file_name = format!("{}.jsonl", crate::util::sanitize_fs_component(provider_session_id));
+        let transcript = self
+            .project_dirs
+            .iter()
+            .map(|(_, path)| path.join(&file_name))
+            .find(|path| path.is_file())?;
 
-        for (name, path) in &self.project_dirs {
-            if !claude_dir_matches_session(name, &suffix) {
-                continue;
-            }
-            let file_path = path.join(format!("{provider_session_id}.jsonl"));
-            if !file_path.is_file() {
-                continue;
-            }
-
-            let mut first_task = String::new();
-            if let Ok(handle) = fs::File::open(&file_path) {
-                for line in BufReader::new(handle).lines().map_while(Result::ok) {
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) else {
-                        continue;
-                    };
-                    if let Some(text) = extract_claude_first_task(&json) {
-                        first_task = text;
-                        break;
-                    }
-                }
-            }
-            if first_task.trim().is_empty() {
-                first_task = crate::i18n::translate(locale, "session.continue_session", &[]);
-            }
-
-            return Some(RecoveryHint {
-                runner_type: "claude-code".to_string(),
-                provider_session_id: provider_session_id.to_string(),
-                current_task: first_task,
-                modified_at_ms: modified_millis(&file_path),
-            });
-        }
-
-        None
+        Some(RecoveryHint {
+            runner_type: "claude-code".to_string(),
+            provider_session_id: provider_session_id.to_string(),
+            current_task: first_claude_task(locale, &transcript),
+            modified_at_ms: modified_millis(&transcript),
+        })
     }
 }
 
@@ -873,77 +902,66 @@ fn load_codex_history_index() -> HashMap<String, RecoveryHint> {
     hints
 }
 
-fn resolve_recovery_hint(
+/// The conversation a stored binding points at. The binding alone decides which one it is;
+/// history files only add a title and a timestamp.
+fn hint_from_binding(
     locale: crate::i18n::AppLocale,
-    session_id: &str,
-    worktree_path: &Path,
-    recovery_bindings: &HashMap<String, RecoveryBinding>,
+    binding: &RecoveryBinding,
     codex_history: &HashMap<String, RecoveryHint>,
     claude_index: &ClaudeHistoryIndex,
 ) -> Option<RecoveryHint> {
-    let worktree_key = normalize_expanded_path(&worktree_path.to_string_lossy());
-    if let Some(binding) = recovery_bindings.get(session_id) {
-        if binding.runner_type == "claude-code" {
-            // The binding already records which conversation this session owns.
-            // Scan the history dir only to enrich the title/timestamp; never let
-            // it decide identity, and never drop the binding when no transcript
-            // file is found. Doing either resumes an unrelated conversation.
-            let mut hint = claude_index
-                .hint_for_provider_session(locale, session_id, &binding.provider_session_id)
-                .or_else(|| claude_index.latest_hint(locale, session_id))
-                .unwrap_or_else(|| RecoveryHint {
-                    runner_type: "claude-code".to_string(),
-                    provider_session_id: binding.provider_session_id.clone(),
-                    current_task: crate::i18n::translate(locale, "session.continue_session", &[]),
-                    modified_at_ms: binding.updated_at_ms,
-                });
-            hint.provider_session_id = binding.provider_session_id.clone();
-            hint.modified_at_ms = hint.modified_at_ms.max(binding.updated_at_ms);
-            return Some(hint);
-        }
-
-        if binding.runner_type == "codex" {
-            let mut hint = codex_history.get(&worktree_key).cloned()?;
-            if hint.provider_session_id != binding.provider_session_id {
-                return None;
-            }
-            hint.modified_at_ms = hint.modified_at_ms.max(binding.updated_at_ms);
-            return Some(hint);
-        }
-    }
-
-    claude_index.latest_hint(locale, session_id)
-}
-
-fn resolve_existing_session_binding(
-    locale: crate::i18n::AppLocale,
-    session: &BackfillSessionBindingInput,
-    codex_history: &HashMap<String, RecoveryHint>,
-    claude_index: &ClaudeHistoryIndex,
-) -> Option<BackfilledSessionBinding> {
-    if session
-        .provider_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some()
-    {
+    if binding.provider_session_id.is_empty() {
         return None;
     }
-
-    let hint = match session.runner_type.trim() {
-        "claude-code" => claude_index.latest_hint(locale, &session.session_id)?,
-        "codex" => {
-            let worktree_path = normalize_path(session.worktree_path.clone())?;
-            codex_history.get(&worktree_path).cloned()?
-        }
+    let found = match binding.runner_type.as_str() {
+        "claude-code" => claude_index.hint_for_provider_session(locale, &binding.provider_session_id),
+        "codex" => codex_history
+            .values()
+            .find(|hint| hint.provider_session_id == binding.provider_session_id)
+            .cloned(),
         _ => return None,
     };
+    let mut hint = found.unwrap_or_else(|| RecoveryHint {
+        runner_type: binding.runner_type.clone(),
+        provider_session_id: binding.provider_session_id.clone(),
+        current_task: crate::i18n::translate(locale, "session.continue_session", &[]),
+        modified_at_ms: 0,
+    });
+    hint.modified_at_ms = hint.modified_at_ms.max(binding.updated_at_ms);
+    Some(hint)
+}
 
-    Some(BackfilledSessionBinding {
-        session_id: session.session_id.clone(),
-        provider_session_id: hint.provider_session_id,
-    })
+/// A session without a recorded conversation may take the newest one in its folder, but only
+/// when the folder is its own worktree. In a shared folder that could be anybody's.
+fn hint_for_backfill(
+    locale: crate::i18n::AppLocale,
+    session: &RecoveryBinding,
+    stored: Option<&RecoveryBinding>,
+    codex_history: &HashMap<String, RecoveryHint>,
+    claude_index: &ClaudeHistoryIndex,
+) -> Option<RecoveryHint> {
+    if !session.provider_session_id.trim().is_empty() {
+        return None;
+    }
+    let from_binding = stored
+        .filter(|stored| stored.runner_type == session.runner_type)
+        .and_then(|stored| hint_from_binding(locale, stored, codex_history, claude_index));
+    if from_binding.is_some() {
+        return from_binding;
+    }
+    if session.isolation.owns_worktree != Some(true) {
+        return None;
+    }
+    let worktree_path = session.worktree_path.as_deref()?;
+    match session.runner_type.as_str() {
+        "claude-code" => {
+            claude_index.latest_hint(locale, &session.session_id, Path::new(worktree_path))
+        }
+        "codex" => codex_history
+            .get(&normalize_expanded_path(worktree_path))
+            .cloned(),
+        _ => None,
+    }
 }
 
 fn numeric_session_id(name: &str) -> Option<String> {
@@ -1027,14 +1045,10 @@ fn collect_known_session_id_floor(
             continue;
         }
 
-        let repo_root = PathBuf::from(&normalized_workspace_path);
-        let worktree_root = session_worktree_base(&repo_root);
-        let Ok(entries) = fs::read_dir(&worktree_root) else {
-            continue;
-        };
-
-        for entry in entries.flatten() {
-            let worktree_path = entry.path();
+        // The older flat folder is shared by several repos. Ids are global, so counting
+        // another repo's folders only raises the floor.
+        for entry in worktree_entries(Path::new(&normalized_workspace_path), None) {
+            let worktree_path = entry;
             if !worktree_path.is_dir() {
                 continue;
             }
@@ -1056,18 +1070,33 @@ fn collect_known_session_id_floor(
     max_seen
 }
 
+/// Folders inside every directory where this repo's worktrees may live.
+fn worktree_entries(repo_root: &Path, custom_location: Option<&str>) -> Vec<PathBuf> {
+    known_worktree_dirs(repo_root, custom_location)
+        .into_iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+        .collect()
+}
+
+fn next_session_id(stored: u64, floor: u64, state_lost: bool) -> u64 {
+    let margin = if state_lost { LOST_STATE_ID_MARGIN } else { 1 };
+    stored.max(floor.saturating_add(margin))
+}
+
 #[tauri::command]
 pub async fn reserve_session_id(
     app: tauri::AppHandle,
     workspaces: Vec<RecoverWorkspaceInput>,
     existing_session_ids: Vec<String>,
 ) -> Result<String, String> {
-    let _lock = SESSION_ID_STATE_LOCK
-        .lock()
-        .map_err(|e| format!("锁定 session ID 状态失败: {e}"))?;
-    let deleted_state = read_deleted_ui_state(&app)?;
-    let recovery_bindings = read_recovery_bindings(&app)?;
-    let mut state = read_session_id_state(&app)?;
+    let _guard = lock_state();
+    let (deleted, deleted_lost) = read_parsed::<DeletedUiState>(&app, DELETED_UI_STATE_KEY)?;
+    let (bindings, bindings_lost) =
+        read_parsed::<Vec<RecoveryBinding>>(&app, RECOVERY_BINDINGS_KEY)?;
+    let (stored, id_state_lost) = read_parsed::<SessionIdState>(&app, SESSION_ID_STATE_KEY)?;
+    let deleted_state = normalize_deleted_ui_state(deleted.unwrap_or_default());
+    let recovery_bindings = normalize_bindings(bindings.unwrap_or_default());
     let floor = collect_known_session_id_floor(
         &deleted_state,
         &recovery_bindings,
@@ -1075,9 +1104,17 @@ pub async fn reserve_session_id(
         &existing_session_ids,
     );
 
-    let candidate = state.next_session_id.max(floor.saturating_add(1));
-    state.next_session_id = candidate.saturating_add(1).max(default_next_session_id());
-    write_session_id_state(&app, &state)?;
+    let candidate = next_session_id(
+        stored.unwrap_or_default().next_session_id,
+        floor,
+        deleted_lost || bindings_lost || id_state_lost,
+    );
+    write_session_id_state(
+        &app,
+        &SessionIdState {
+            next_session_id: candidate.saturating_add(1),
+        },
+    )?;
     Ok(candidate.to_string())
 }
 
@@ -1086,42 +1123,38 @@ pub async fn load_ui_states(
     app: tauri::AppHandle,
     keys: Vec<String>,
 ) -> Result<HashMap<String, Option<String>>, String> {
+    let _guard = lock_state();
     let mut states = HashMap::new();
     for key in keys {
-        states.insert(key.clone(), read_ui_state(&app, &key)?);
+        // Only the frontend knows the shape. Checking that it parses keeps a damaged file
+        // from being replaced by an empty state.
+        let (value, _) = read_parsed::<serde_json::Value>(&app, &key)?;
+        let content = if value.is_some() { read_ui_state(&app, &key)? } else { None };
+        states.insert(key, content);
     }
     Ok(states)
 }
 
+/// Damaged state files set aside since the last call.
+#[tauri::command]
+pub async fn take_state_notices() -> Vec<StateNotice> {
+    std::mem::take(
+        &mut *STATE_NOTICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 #[tauri::command]
 pub async fn save_ui_state(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
+    let _guard = lock_state();
     write_ui_state(&app, &key, &value)
 }
 
 #[tauri::command]
 pub async fn remove_ui_state(app: tauri::AppHandle, key: String) -> Result<(), String> {
+    let _guard = lock_state();
     remove_ui_state_file(&app, &key)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveRecoveryBindingInput {
-    session_id: String,
-    runner_type: String,
-    provider_session_id: String,
-    #[serde(default)]
-    worktree_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackfillSessionBindingInput {
-    session_id: String,
-    runner_type: String,
-    #[serde(default)]
-    worktree_path: Option<String>,
-    #[serde(default)]
-    provider_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1133,70 +1166,54 @@ pub struct BackfilledSessionBinding {
 
 #[tauri::command]
 pub async fn load_deleted_ui_state(app: tauri::AppHandle) -> Result<DeletedUiState, String> {
+    let _guard = lock_state();
     read_deleted_ui_state(&app)
 }
 
+/// Record what is known about a session. Fields left out keep their stored value.
 #[tauri::command]
 pub async fn save_recovery_binding(
     app: tauri::AppHandle,
-    input: SaveRecoveryBindingInput,
+    input: RecoveryBinding,
 ) -> Result<(), String> {
-    upsert_recovery_binding(
-        &app,
-        RecoveryBinding {
-            session_id: input.session_id,
-            runner_type: input.runner_type,
-            provider_session_id: input.provider_session_id,
-            worktree_path: input.worktree_path,
-            updated_at_ms: 0,
-        },
-    )
+    let _guard = lock_state();
+    upsert_recovery_bindings(&app, vec![input])
 }
 
-#[tauri::command]
-pub async fn backfill_workspace_session_bindings(
-    app: tauri::AppHandle,
-    sessions: Vec<BackfillSessionBindingInput>,
-) -> Result<Vec<BackfilledSessionBinding>, String> {
-    if sessions.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let codex_history = load_codex_history_index();
-    let claude_index = ClaudeHistoryIndex::load();
-    backfill_session_bindings_with(&app, sessions, &codex_history, &claude_index)
-}
-
+/// Store the current facts about every session and find missing conversation ids.
 fn backfill_session_bindings_with(
     app: &tauri::AppHandle,
-    sessions: Vec<BackfillSessionBindingInput>,
+    locale: crate::i18n::AppLocale,
+    sessions: Vec<RecoveryBinding>,
     codex_history: &HashMap<String, RecoveryHint>,
     claude_index: &ClaudeHistoryIndex,
 ) -> Result<Vec<BackfilledSessionBinding>, String> {
-    use tauri::Manager;
-    let locale = crate::i18n::current_locale(&app.state::<crate::i18n::LocaleState>());
+    let _guard = lock_state();
+    let stored = read_recovery_bindings(app)?
+        .into_iter()
+        .map(|binding| (binding.session_id.clone(), binding))
+        .collect::<HashMap<_, _>>();
     let mut backfilled = Vec::new();
+    let mut updates = Vec::new();
 
-    for session in sessions {
-        let Some(binding) =
-            resolve_existing_session_binding(locale, &session, codex_history, claude_index)
-        else {
-            continue;
-        };
-
-        upsert_recovery_binding(
-            app,
-            RecoveryBinding {
-                session_id: binding.session_id.clone(),
-                runner_type: session.runner_type.trim().to_string(),
-                provider_session_id: binding.provider_session_id.clone(),
-                worktree_path: normalize_path(session.worktree_path.clone()),
-                updated_at_ms: 0,
-            },
-        )?;
-        backfilled.push(binding);
+    for mut session in sessions {
+        if let Some(hint) = hint_for_backfill(
+            locale,
+            &session,
+            stored.get(&session.session_id),
+            codex_history,
+            claude_index,
+        ) {
+            session.provider_session_id = hint.provider_session_id.clone();
+            backfilled.push(BackfilledSessionBinding {
+                session_id: session.session_id.clone(),
+                provider_session_id: hint.provider_session_id,
+            });
+        }
+        updates.push(session);
     }
 
+    upsert_recovery_bindings(app, updates)?;
     Ok(backfilled)
 }
 
@@ -1208,7 +1225,14 @@ pub async fn mark_deleted_items(
     session_refs: Vec<DeleteSessionInput>,
     workspace_refs: Vec<DeleteWorkspaceInput>,
 ) -> Result<(), String> {
+    let _guard = lock_state();
     let mut state = read_deleted_ui_state(&app)?;
+    // A deleted session must not come back, and its folder may be claimed by a later one.
+    let removed_ids = session_ids
+        .iter()
+        .chain(session_refs.iter().map(|item| &item.session_id))
+        .map(|id| id.trim().to_string())
+        .collect::<HashSet<_>>();
     let mut next_session_ids = state.session_ids.into_iter().collect::<HashSet<_>>();
     let mut next_workspace_ids = state.workspace_ids.into_iter().collect::<HashSet<_>>();
     let mut next_session_refs = state.sessions;
@@ -1248,7 +1272,8 @@ pub async fn mark_deleted_items(
     state.workspace_ids = next_workspace_ids.into_iter().collect();
     state.sessions = unique_session_refs(next_session_refs);
     state.workspaces = unique_workspace_refs(next_workspace_refs);
-    write_deleted_ui_state(&app, &state)
+    write_deleted_ui_state(&app, &state)?;
+    remove_recovery_bindings_by_session_ids(&app, &removed_ids)
 }
 
 #[tauri::command]
@@ -1259,6 +1284,7 @@ pub async fn clear_deleted_items(
     session_refs: Vec<DeleteSessionInput>,
     workspace_refs: Vec<DeleteWorkspaceInput>,
 ) -> Result<(), String> {
+    let _guard = lock_state();
     let mut state = read_deleted_ui_state(&app)?;
     let removed_session_ids = session_ids.into_iter().collect::<HashSet<_>>();
     let removed_workspace_ids = workspace_ids.into_iter().collect::<HashSet<_>>();
@@ -1324,18 +1350,17 @@ pub struct WorkspaceSessionBootstrap {
     backfilled: Vec<BackfilledSessionBinding>,
 }
 
-/// 启动时的单次入口，替代先后调用 recover_workspace_sessions 和
-/// backfill_workspace_session_bindings。两者过去各自 load_codex_history_index()
-/// 走一遍 ~/.codex/sessions，而 claude 那侧更糟：latest_claude_hint 会按
-/// 每个 worktree 重扫一次 ~/.claude/projects。这里两份索引各建一次。
+/// 启动时的单次入口：恢复缺失的 session，并补全已有 session 的会话绑定。
+/// 两份历史索引各建一次。扫描要读几百个文件，所以放到阻塞线程池里，不占主线程。
 ///
-/// 两半各自吞掉自己的错误，对应前端原本对两个 invoke 各挂的 .catch(() => [])。
+/// 两半各自吞掉自己的错误：恢复失败不应拦住启动。
 #[tauri::command]
-pub fn bootstrap_workspace_sessions(
+pub async fn bootstrap_workspace_sessions(
     app: tauri::AppHandle,
     workspaces: Vec<RecoverWorkspaceInput>,
     existing_session_ids: Vec<String>,
-    sessions: Vec<BackfillSessionBindingInput>,
+    sessions: Vec<RecoveryBinding>,
+    worktree_location: Option<String>,
 ) -> Result<WorkspaceSessionBootstrap, String> {
     if workspaces.is_empty() && sessions.is_empty() {
         return Ok(WorkspaceSessionBootstrap {
@@ -1344,155 +1369,176 @@ pub fn bootstrap_workspace_sessions(
         });
     }
 
-    let codex_history = load_codex_history_index();
-    let claude_index = ClaudeHistoryIndex::load();
+    tauri::async_runtime::spawn_blocking(move || {
+        let locale = crate::i18n::current_locale(&app.state::<crate::i18n::LocaleState>());
+        let codex_history = load_codex_history_index();
+        let claude_index = ClaudeHistoryIndex::load();
 
-    let recovered = if workspaces.is_empty() {
-        vec![]
-    } else {
-        recover_sessions_with(
+        let recovered = recover_sessions_with(
             &app,
+            locale,
             workspaces,
             existing_session_ids,
+            worktree_location.as_deref(),
             &codex_history,
             &claude_index,
         )
-        .unwrap_or_default()
-    };
+        .unwrap_or_else(|error| {
+            eprintln!("[ui-state] session recovery failed: {error}");
+            vec![]
+        });
+        let backfilled =
+            backfill_session_bindings_with(&app, locale, sessions, &codex_history, &claude_index)
+                .unwrap_or_else(|error| {
+                    eprintln!("[ui-state] binding backfill failed: {error}");
+                    vec![]
+                });
 
-    let backfilled = if sessions.is_empty() {
-        vec![]
-    } else {
-        backfill_session_bindings_with(&app, sessions, &codex_history, &claude_index)
-            .unwrap_or_default()
-    };
-
-    Ok(WorkspaceSessionBootstrap {
-        recovered,
-        backfilled,
+        WorkspaceSessionBootstrap {
+            recovered,
+            backfilled,
+        }
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn recover_workspace_sessions(
-    app: tauri::AppHandle,
-    workspaces: Vec<RecoverWorkspaceInput>,
-    existing_session_ids: Vec<String>,
-) -> Result<Vec<RecoveredSession>, String> {
-    if workspaces.is_empty() {
-        return Ok(vec![]);
+/// Whether a recorded session that the folder scan did not find belongs to this workspace.
+fn binding_belongs_to_workspace(
+    binding: &RecoveryBinding,
+    workspace_id: &str,
+    workspace_path: &str,
+) -> bool {
+    if binding.workspace_id.as_deref() == Some(workspace_id) {
+        return true;
     }
-
-    let codex_history = load_codex_history_index();
-    let claude_index = ClaudeHistoryIndex::load();
-    recover_sessions_with(
-        &app,
-        workspaces,
-        existing_session_ids,
-        &codex_history,
-        &claude_index,
-    )
+    // A workspace added again has a new id; its folder is still the same.
+    let repo_path = binding.repo_path.as_ref().or(binding.workdir.as_ref());
+    normalize_path(repo_path.cloned()).as_deref() == Some(workspace_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_sessions_with(
     app: &tauri::AppHandle,
+    locale: crate::i18n::AppLocale,
     workspaces: Vec<RecoverWorkspaceInput>,
     existing_session_ids: Vec<String>,
+    worktree_location: Option<&str>,
     codex_history: &HashMap<String, RecoveryHint>,
     claude_index: &ClaudeHistoryIndex,
 ) -> Result<Vec<RecoveredSession>, String> {
-    let deleted_state = read_deleted_ui_state(app)?;
-    let recovery_bindings = read_recovery_bindings(app)?
+    let (deleted_state, recovery_bindings) = {
+        let _guard = lock_state();
+        (read_deleted_ui_state(app)?, read_recovery_bindings(app)?)
+    };
+    let recovery_bindings = recovery_bindings
         .into_iter()
         .map(|binding| (binding.session_id.clone(), binding))
         .collect::<HashMap<_, _>>();
-    let existing = existing_session_ids.into_iter().collect::<HashSet<_>>();
+    // Grows with every recovered session, so no id is recovered twice.
+    let mut known = existing_session_ids.into_iter().collect::<HashSet<_>>();
     let worktree_owner = worktree_owner_index(&recovery_bindings);
-    let locale = {
-        use tauri::Manager;
-        crate::i18n::current_locale(&app.state::<crate::i18n::LocaleState>())
-    };
     let mut recovered = Vec::new();
 
     for workspace in workspaces {
-        let normalized_workspace_path = normalize_path(Some(workspace.workspace_path)).unwrap_or_default();
-        if normalized_workspace_path.is_empty() {
-            continue;
-        }
-        let repo_root = PathBuf::from(&normalized_workspace_path);
-        let worktree_root = session_worktree_base(&repo_root);
-        if !worktree_root.exists() {
-            continue;
-        }
-
-        let base_branch = default_base_branch(&repo_root);
-
-        for entry in fs::read_dir(&worktree_root)
-            .map_err(|e| format!("读取 {} 失败: {e}", worktree_root.display()))?
-            .flatten()
+        let workspace_path = normalize_path(Some(workspace.workspace_path)).unwrap_or_default();
+        if workspace_path.is_empty()
+            || deleted_state.workspace_ids.contains(&workspace.workspace_id)
+            || deleted_state
+                .workspaces
+                .iter()
+                .any(|entry| entry.matches(&workspace.workspace_id, Some(&workspace_path)))
         {
-            let worktree_path = entry.path();
-            if !worktree_path.is_dir() {
-                continue;
-            }
+            continue;
+        }
+        let repo_root = PathBuf::from(&workspace_path);
+        let fallback_base = default_base_branch(&repo_root);
+        let is_deleted = |session_id: &str| {
+            deleted_state.session_ids.iter().any(|id| id == session_id)
+                || deleted_state
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.matches(session_id, Some(&workspace.workspace_id)))
+        };
 
-            let Some(dir_name) = worktree_path.file_name().and_then(|name| name.to_str()) else {
+        // (session id, folder, linked worktree?, name given by the user)
+        let mut found: Vec<(String, PathBuf, bool, Option<String>)> = Vec::new();
+        for folder in worktree_entries(&repo_root, worktree_location) {
+            let Some(dir_name) = folder.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let worktree_key = normalize_expanded_path(&worktree_path.to_string_lossy());
+            let key = normalize_expanded_path(&folder.to_string_lossy());
             let Some((session_id, name_is_custom)) =
-                resolve_worktree_session(dir_name, &worktree_key, &worktree_owner)
+                resolve_worktree_session(dir_name, &key, &worktree_owner)
             else {
                 continue;
             };
-            if existing.contains(&session_id) || deleted_state.session_ids.contains(&session_id) {
-                continue;
-            }
-            if deleted_state
-                .sessions
-                .iter()
-                .any(|entry| entry.matches(&session_id, Some(&workspace.workspace_id)))
+            // The older flat folder also holds worktrees of other repos.
+            if known.contains(&session_id)
+                || is_deleted(&session_id)
+                || !is_linked_worktree_of(&repo_root, &folder)
             {
                 continue;
             }
-            if deleted_state.workspace_ids.contains(&workspace.workspace_id)
-                || deleted_state
-                    .workspaces
-                    .iter()
-                    .any(|entry| entry.matches(&workspace.workspace_id, Some(&normalized_workspace_path)))
+            let custom_name = name_is_custom.then(|| dir_name.to_string());
+            known.insert(session_id.clone());
+            found.push((session_id, folder, true, custom_name));
+        }
+        // Sessions in the main checkout or in a worktree Code Bar did not create.
+        for binding in recovery_bindings.values() {
+            let Some(workdir) = binding.workdir.as_deref().map(PathBuf::from) else {
+                continue;
+            };
+            if known.contains(&binding.session_id)
+                || is_deleted(&binding.session_id)
+                || !binding_belongs_to_workspace(binding, &workspace.workspace_id, &workspace_path)
+                || !workdir.is_dir()
             {
                 continue;
             }
+            known.insert(binding.session_id.clone());
+            found.push((
+                binding.session_id.clone(),
+                workdir,
+                binding.worktree_path.is_some(),
+                None,
+            ));
+        }
 
-            let Some(hint) = resolve_recovery_hint(
-                locale,
-                &session_id,
-                &worktree_path,
-                &recovery_bindings,
-                codex_history,
-                claude_index,
-            ) else {
+        for (session_id, folder, is_worktree, folder_name) in found {
+            let binding = recovery_bindings.get(&session_id);
+            let hint = binding
+                .and_then(|binding| hint_from_binding(locale, binding, codex_history, claude_index))
+                .or_else(|| {
+                    // Nothing recorded: the newest conversation of its own worktree.
+                    // An attached worktree may hold conversations of the user's own.
+                    let is_own = binding
+                        .is_none_or(|binding| binding.isolation.owns_worktree != Some(false));
+                    (is_worktree && is_own)
+                        .then(|| claude_index.latest_hint(locale, &session_id, &folder))
+                        .flatten()
+                });
+            let Some(hint) = hint else {
+                known.remove(&session_id);
                 continue;
             };
 
-            let branch_name = current_branch(&worktree_path);
-            let workdir = worktree_path.to_string_lossy().to_string();
-            let current_task = hint.current_task.clone();
-
+            let recorded_name = binding.and_then(|binding| binding.name.clone());
+            let name_is_custom = match &recorded_name {
+                Some(_) => binding.is_some_and(|binding| binding.name_is_custom),
+                None => folder_name.is_some(),
+            };
+            let workdir = folder.to_string_lossy().to_string();
             recovered.push(RecoveredSession {
-                id: session_id.clone(),
                 // 自定义目录名就是用户起的名字，优先于用任务摘要当标题
-                name: if name_is_custom {
-                    dir_name.to_string()
-                } else {
-                    normalize_task_title(locale, &current_task, &session_id)
-                },
+                name: recorded_name
+                    .or(folder_name)
+                    .unwrap_or_else(|| normalize_task_title(locale, &hint.current_task, &session_id)),
                 name_is_custom,
                 workspace_id: workspace.workspace_id.clone(),
-                workdir: workdir.clone(),
                 status: "idle".to_string(),
-                current_task,
-                created_at: modified_millis(&worktree_path),
+                current_task: hint.current_task,
+                created_at: modified_millis(&folder),
                 diff_files: vec![],
                 output: vec![],
                 runner: RecoveredRunnerConfig {
@@ -1502,10 +1548,22 @@ fn recover_sessions_with(
                     api_base_url: String::new(),
                     api_key_override: String::new(),
                 },
-                branch_name,
-                base_branch: base_branch.clone(),
-                worktree_path: Some(workdir),
+                branch_name: is_worktree.then(|| current_branch(&folder)).flatten(),
+                base_branch: is_worktree
+                    .then(|| {
+                        binding
+                            .and_then(|binding| binding.base_branch.clone())
+                            .or_else(|| fallback_base.clone())
+                    })
+                    .flatten(),
+                worktree_path: is_worktree.then(|| workdir.clone()),
+                workdir,
                 provider_session_id: Some(hint.provider_session_id),
+                repo_path: binding.and_then(|binding| binding.repo_path.clone()),
+                isolation: binding
+                    .map(|binding| binding.isolation.clone())
+                    .unwrap_or_default(),
+                id: session_id,
             });
         }
     }
@@ -1524,7 +1582,7 @@ mod tests {
             runner_type: "claude-code".to_string(),
             provider_session_id: "provider-1".to_string(),
             worktree_path: Some(worktree_path.to_string()),
-            updated_at_ms: 0,
+            ..RecoveryBinding::default()
         }
     }
 
@@ -1584,5 +1642,138 @@ mod tests {
             resolve_worktree_session("login-fix", &key("/repo/.worktrees/login-fix"), &owner),
             None
         );
+    }
+
+    #[test]
+    fn partial_update_keeps_what_the_stored_binding_knows() {
+        let mut bindings = Vec::new();
+        merge_binding(
+            &mut bindings,
+            RecoveryBinding {
+                session_id: "3".into(),
+                runner_type: "claude-code".into(),
+                workspace_id: Some("ws".into()),
+                workdir: Some("/repo".into()),
+                name: Some("Login".into()),
+                name_is_custom: true,
+                isolation: IsolationRecord {
+                    isolation: Some("shared".into()),
+                    owns_worktree: Some(false),
+                    owns_branch: Some(false),
+                },
+                ..RecoveryBinding::default()
+            },
+        );
+        // What the conversation event writes: no workspace, folder or name.
+        merge_binding(
+            &mut bindings,
+            RecoveryBinding {
+                session_id: "3".into(),
+                runner_type: "claude-code".into(),
+                provider_session_id: "conversation".into(),
+                ..RecoveryBinding::default()
+            },
+        );
+
+        assert_eq!(bindings.len(), 1);
+        let stored = &bindings[0];
+        assert_eq!(stored.provider_session_id, "conversation");
+        assert_eq!(stored.workdir.as_deref(), Some("/repo"));
+        assert!(stored.name_is_custom);
+        assert_eq!(stored.isolation.isolation.as_deref(), Some("shared"));
+
+        // Another runner must not inherit the conversation.
+        merge_binding(
+            &mut bindings,
+            RecoveryBinding {
+                session_id: "3".into(),
+                runner_type: "codex".into(),
+                ..RecoveryBinding::default()
+            },
+        );
+        assert_eq!(bindings[0].provider_session_id, "");
+    }
+
+    #[test]
+    fn bindings_written_by_older_versions_still_load() {
+        let old = r#"[{"sessionId":"5","runnerType":"codex","providerSessionId":"p","worktreePath":"/w/session-5","updatedAtMs":9}]"#;
+        let bindings = normalize_bindings(serde_json::from_str(old).expect("old format"));
+        assert_eq!(bindings[0].provider_session_id, "p");
+        assert_eq!(bindings[0].isolation, IsolationRecord::default());
+    }
+
+    #[test]
+    fn shared_folder_never_guesses_a_conversation() {
+        let codex_history = HashMap::from([(
+            key("/repo"),
+            RecoveryHint {
+                runner_type: "codex".into(),
+                provider_session_id: "somebody-else".into(),
+                current_task: "task".into(),
+                modified_at_ms: 1,
+            },
+        )]);
+        let index = ClaudeHistoryIndex { project_dirs: vec![] };
+        let locale = crate::i18n::AppLocale::EnUs;
+        let mut session = RecoveryBinding {
+            session_id: "3".into(),
+            runner_type: "codex".into(),
+            workdir: Some("/repo".into()),
+            ..RecoveryBinding::default()
+        };
+        assert!(hint_for_backfill(locale, &session, None, &codex_history, &index).is_none());
+
+        // The recorded conversation is used even when its history file is gone.
+        let stored = RecoveryBinding {
+            provider_session_id: "mine".into(),
+            ..session.clone()
+        };
+        let hint = hint_for_backfill(locale, &session, Some(&stored), &codex_history, &index);
+        assert_eq!(hint.expect("binding").provider_session_id, "mine");
+
+        // Its own worktree may be searched.
+        session.worktree_path = Some("/repo".into());
+        session.isolation.owns_worktree = Some(true);
+        let hint = hint_for_backfill(locale, &session, None, &codex_history, &index);
+        assert_eq!(hint.expect("folder").provider_session_id, "somebody-else");
+    }
+
+    #[test]
+    fn recorded_session_finds_its_workspace_by_id_or_folder() {
+        let binding = RecoveryBinding {
+            workspace_id: Some("old".into()),
+            workdir: Some("/repo".into()),
+            ..RecoveryBinding::default()
+        };
+        assert!(binding_belongs_to_workspace(&binding, "old", "/elsewhere"));
+        assert!(binding_belongs_to_workspace(&binding, "new", &key("/repo")));
+        assert!(!binding_belongs_to_workspace(&binding, "new", &key("/other")));
+    }
+
+    #[test]
+    fn lost_state_leaves_a_gap_in_session_ids() {
+        assert_eq!(next_session_id(12, 5, false), 12);
+        assert_eq!(next_session_id(1, 20, false), 21);
+        assert_eq!(next_session_id(1, 20, true), 20 + LOST_STATE_ID_MARGIN);
+    }
+
+    #[test]
+    fn damaged_file_is_kept_and_writes_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("code-bar-state-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("code-bar-sessions.json");
+        write_atomically(&path, "{broken").expect("write");
+        let kept = quarantine_file(&path).expect("quarantine");
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&kept).expect("kept"), "{broken");
+
+        std::thread::scope(|scope| {
+            for value in 0..8 {
+                let path = &path;
+                scope.spawn(move || write_atomically(path, &value.to_string()));
+            }
+        });
+        assert_eq!(fs::read_dir(&dir).expect("list").count(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

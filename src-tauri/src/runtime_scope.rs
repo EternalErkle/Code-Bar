@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use crate::util::normalize_expanded_path;
+use crate::util::{expand_path, normalize_expanded_path};
 
 pub const UI_STATE_NAMESPACE_DEV: &str = "dev";
 pub const WORKTREE_ROOT_DIR: &str = "code-bar-worktrees";
 pub const WORKTREE_ROOT_DIR_DEV: &str = "code-bar-worktrees-dev";
 
-/// Worktrees live on this drive when it exists, keeping large checkouts off the system drive.
+/// Worktrees live on this drive when it is usable, keeping large checkouts off the system drive.
 #[cfg(windows)]
 const PREFERRED_WORKTREE_DRIVE: &str = "D:\\";
 
@@ -26,19 +26,67 @@ fn session_worktree_root_dir() -> &'static str {
     }
 }
 
-/// Top-level directory shared by all repos' session worktrees.
-fn session_worktree_root(repo_root: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let drive = Path::new(PREFERRED_WORKTREE_DRIVE);
-        if drive.is_dir() {
-            return drive.join(session_worktree_root_dir());
-        }
-    }
+/// Folder beside the repo that held every worktree before per-repo folders existed.
+/// It stays a valid creation target when the preferred drive cannot be used.
+fn sibling_worktree_root(repo_root: &Path) -> PathBuf {
     repo_root
         .parent()
         .unwrap_or(repo_root)
         .join(format!(".{}", session_worktree_root_dir()))
+}
+
+fn custom_worktree_root(custom_root: Option<&str>) -> Option<PathBuf> {
+    let trimmed = custom_root?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(expand_path(trimmed)))
+}
+
+/// Directories to create a repo's worktrees in, most preferred first. The caller moves on to
+/// the next entry when a drive is missing, full or read-only.
+pub fn worktree_base_candidates(repo_root: &Path, custom_root: Option<&str>) -> Vec<PathBuf> {
+    let key = repo_worktree_key(repo_root);
+    let mut bases = Vec::new();
+    if let Some(custom) = custom_worktree_root(custom_root) {
+        bases.push(custom.join(&key));
+    }
+    #[cfg(windows)]
+    bases.push(
+        Path::new(PREFERRED_WORKTREE_DRIVE)
+            .join(session_worktree_root_dir())
+            .join(&key),
+    );
+    bases.push(sibling_worktree_root(repo_root).join(&key));
+    bases
+}
+
+/// Every directory that may directly contain worktrees of this repo, including the older flat
+/// folder shared by all sibling repos. Entries of that folder must be checked for ownership.
+pub fn known_worktree_dirs(repo_root: &Path, custom_root: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = worktree_base_candidates(repo_root, custom_root);
+    dirs.push(sibling_worktree_root(repo_root));
+    dirs
+}
+
+/// True when the path sits where Code Bar puts worktrees of this repo. Used as a last guard
+/// before a folder is deleted, independent of what the saved session claims.
+pub fn is_app_worktree_path(repo_root: &Path, worktree_path: &Path) -> bool {
+    let is_app_root = |name: &str| {
+        let name = name.trim_start_matches('.');
+        name == WORKTREE_ROOT_DIR || name == WORKTREE_ROOT_DIR_DEV
+    };
+    let names: Vec<String> = worktree_path
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .filter_map(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    names
+        .first()
+        .is_some_and(|parent| *parent == repo_worktree_key(repo_root).to_ascii_lowercase())
+        || names.iter().any(|name| is_app_root(name))
 }
 
 /// Stable per-repo directory name: readable basename plus a hash of the full path,
@@ -61,11 +109,6 @@ pub fn repo_worktree_key(repo_root: &Path) -> String {
     let name = name.trim_matches('-');
     let name = if name.is_empty() { "repo" } else { name };
     format!("{name}-{hash:08x}")
-}
-
-/// Directory holding the session worktrees of one repo.
-pub fn session_worktree_base(repo_root: &Path) -> PathBuf {
-    session_worktree_root(repo_root).join(repo_worktree_key(repo_root))
 }
 
 #[cfg(test)]
@@ -95,5 +138,35 @@ mod tests {
     fn repo_key_sanitizes_spaces() {
         let key = repo_worktree_key(Path::new("/x/Genshin translation thing"));
         assert!(key.starts_with("Genshin-translation-thing-"), "{key}");
+    }
+
+    #[test]
+    fn custom_location_comes_first_and_the_sibling_folder_stays_available() {
+        let repo = Path::new("/work/app");
+        let key = repo_worktree_key(repo);
+        let bases = worktree_base_candidates(repo, Some("/big/wt"));
+        assert_eq!(bases.first(), Some(&PathBuf::from("/big/wt").join(&key)));
+        assert_eq!(bases.last(), Some(&sibling_worktree_root(repo).join(&key)));
+        assert_eq!(
+            worktree_base_candidates(repo, Some("  ")),
+            worktree_base_candidates(repo, None)
+        );
+        assert!(known_worktree_dirs(repo, None).contains(&sibling_worktree_root(repo)));
+    }
+
+    #[test]
+    fn app_worktree_paths_are_recognized_and_others_are_not() {
+        let repo = Path::new("/work/app");
+        let key = repo_worktree_key(repo);
+        for path in [
+            "/work/.code-bar-worktrees/login".to_string(),
+            format!("/d/code-bar-worktrees/{key}/login"),
+            format!("/big/wt/{key}/login"),
+        ] {
+            assert!(is_app_worktree_path(repo, Path::new(&path)), "{path}");
+        }
+        for path in ["/work/app", "/work/other-checkout", "/home/me/wt/login"] {
+            assert!(!is_app_worktree_path(repo, Path::new(path)), "{path}");
+        }
     }
 }

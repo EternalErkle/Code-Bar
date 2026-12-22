@@ -1,0 +1,314 @@
+import { invoke } from "@tauri-apps/api/core";
+import { sanitizeRunnerConfig, useSettingsStore } from "../store/settingsStore";
+import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import { useWorkspaceStore, type Workspace } from "../store/workspaceStore";
+
+const inTauri = () => "__TAURI_INTERNALS__" in window;
+
+// ── Errors ───────────────────────────────────────────────────
+
+/// `code` is translated under `isolation.errors`, `detail` is raw git or OS output.
+export interface LifecycleError {
+  code: string;
+  detail: string;
+}
+
+export function toLifecycleError(error: unknown, code = "internal"): LifecycleError {
+  if (error && typeof error === "object" && "code" in error && "detail" in error) {
+    return error as LifecycleError;
+  }
+  return { code, detail: error instanceof Error ? error.message : String(error) };
+}
+
+const warn = (step: string) => (error: unknown) => {
+  console.warn(`[session-lifecycle] ${step} failed:`, error);
+};
+
+// ── Repository options ───────────────────────────────────────
+
+export interface RepoOptions {
+  isGit: boolean;
+  hasCommits: boolean;
+  currentBranch: string | null;
+  branches: { name: string; remote: boolean; checkedOutAt: string | null }[];
+  worktrees: { path: string; branch: string | null }[];
+}
+
+export async function loadRepoOptions(repoPath: string): Promise<RepoOptions> {
+  if (!inTauri()) {
+    return { isGit: false, hasCommits: false, currentBranch: null, branches: [], worktrees: [] };
+  }
+  return invoke<RepoOptions>("list_repo_options", { repoPath });
+}
+
+export function isSameFolder(a: string, b: string): boolean {
+  const normalize = (path: string) => {
+    const unified = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    return /^[a-z]:/i.test(unified) ? unified.toLowerCase() : unified;
+  };
+  return normalize(a) === normalize(b);
+}
+
+// ── Creation ─────────────────────────────────────────────────
+
+export type IsolationChoice =
+  | { isolation: "worktree"; baseBranch?: string; existingBranch?: string }
+  | { isolation: "existing"; existingWorktree: string; baseBranch?: string }
+  | { isolation: "shared" };
+
+interface CreatedIsolation {
+  worktreePath: string;
+  branch: string | null;
+  baseBranch: string | null;
+  ownsWorktree: boolean;
+  ownsBranch: boolean;
+  locationFallback: boolean;
+}
+
+async function reserveSessionId(): Promise<string> {
+  const existingSessionIds = useSessionStore.getState().sessions.map((session) => session.id);
+  if (inTauri()) {
+    return invoke<string>("reserve_session_id", {
+      workspaces: useWorkspaceStore.getState().workspaces.map((workspace) => ({
+        workspaceId: workspace.id,
+        workspacePath: workspace.path,
+      })),
+      existingSessionIds,
+    });
+  }
+  return String(Math.max(0, ...existingSessionIds.map(Number).filter(Number.isFinite)) + 1);
+}
+
+/// The backend's copy of what identifies a session, used to rebuild it if the UI state is lost.
+export function toRecoveryBinding(session: ClaudeSession) {
+  return {
+    sessionId: session.id,
+    runnerType: session.runner.type,
+    providerSessionId: session.providerSessionId ?? "",
+    worktreePath: session.worktreePath ?? null,
+    workspaceId: session.workspaceId,
+    repoPath: session.repoPath ?? null,
+    workdir: session.workdir,
+    baseBranch: session.baseBranch ?? null,
+    name: session.name,
+    nameIsCustom: session.nameIsCustom ?? false,
+    isolation: session.isolation ?? null,
+    ownsWorktree: session.ownsWorktree ?? null,
+    ownsBranch: session.ownsBranch ?? null,
+  };
+}
+
+/// Create a session and open it. The folder is prepared first: if that fails nothing is added
+/// and the LifecycleError is thrown, so a session never starts in a folder nobody chose.
+export async function createSession({
+  workspace,
+  name,
+  choice,
+  repoPath = workspace.path,
+}: {
+  workspace: Workspace;
+  name: string;
+  choice: IsolationChoice;
+  repoPath?: string;
+}): Promise<{ id: string; fallbackPath: string | null }> {
+  let id: string;
+  let created: CreatedIsolation | null = null;
+  try {
+    id = await reserveSessionId();
+    if (choice.isolation !== "shared") {
+      const { isolation: _, ...source } = choice;
+      created = await invoke<CreatedIsolation>("setup_session_worktree", {
+        input: {
+          repoPath,
+          sessionId: id,
+          name,
+          worktreeLocation: useSettingsStore.getState().settings.worktreeLocation,
+          ...source,
+        },
+      });
+    }
+  } catch (error) {
+    throw toLifecycleError(error);
+  }
+
+  const workdir = created?.worktreePath ?? repoPath;
+  if (inTauri()) {
+    await invoke("clear_deleted_items", {
+      sessionIds: [id],
+      workspaceIds: [],
+      sessionRefs: [{ sessionId: id, workspaceId: workspace.id }],
+      workspaceRefs: [],
+    }).catch(warn("clearing the deletion record"));
+    await invoke("remember_session_workdir", { sessionId: id, workdir })
+      .catch(warn("remembering the folder"));
+  }
+
+  const store = useSessionStore.getState();
+  store.addSession({
+    id,
+    workspaceId: workspace.id,
+    workdir,
+    repoPath,
+    name: name || undefined,
+    runner: sanitizeRunnerConfig(useSettingsStore.getState().settings.runner),
+    isolation: choice.isolation,
+    worktreePath: created?.worktreePath,
+    branchName: created?.branch ?? undefined,
+    baseBranch: created?.baseBranch ?? undefined,
+    ownsWorktree: created?.ownsWorktree ?? false,
+    ownsBranch: created?.ownsBranch ?? false,
+  });
+  store.setActiveSession(id);
+  store.setExpandedSession(id);
+  useWorkbenchStore.getState().focusSession(id);
+
+  const session = useSessionStore.getState().sessions.find((item) => item.id === id);
+  if (inTauri() && session) {
+    void invoke("save_recovery_binding", { input: toRecoveryBinding(session) })
+      .catch(warn("saving the recovery record"));
+  }
+  return { id, fallbackPath: created?.locationFallback ? workdir : null };
+}
+
+// ── Removal ──────────────────────────────────────────────────
+
+export type RemovalChoice = "keep" | "keepBranch" | "deleteAll";
+
+export interface UnsavedWork {
+  dirty: number;
+  untracked: number;
+  unpushed: number;
+  detached: number;
+}
+
+export interface RemovalPreflight {
+  sessionId: string;
+  folderMissing: boolean;
+  work: UnsavedWork;
+  error: LifecycleError | null;
+}
+
+export function ownsFolder(session: ClaudeSession): boolean {
+  return session.ownsWorktree === true && !!session.worktreePath;
+}
+
+function toRemovalTarget(session: ClaudeSession, workspace: Workspace) {
+  return {
+    sessionId: session.id,
+    repoPath: session.repoPath ?? workspace.path,
+    worktreePath: session.worktreePath ?? "",
+    branch: session.ownsBranch ? session.branchName ?? null : null,
+    baseBranch: session.baseBranch ?? null,
+  };
+}
+
+export async function preflightRemoval(sessions: ClaudeSession[], workspace: Workspace): Promise<RemovalPreflight[]> {
+  const targets = sessions.filter(ownsFolder).map((session) => toRemovalTarget(session, workspace));
+  if (!inTauri() || targets.length === 0) return [];
+  return invoke<RemovalPreflight[]>("preflight_session_removal", { targets });
+}
+
+/// Another session working in this session's worktree, outside the group being removed.
+export function findFolderUser(session: ClaudeSession, removedIds: string[]): ClaudeSession | undefined {
+  return useSessionStore.getState().sessions.find((other) =>
+    other.id !== session.id && !removedIds.includes(other.id) && isSameFolder(other.workdir, session.workdir)
+  );
+}
+
+async function removeOne(
+  session: ClaudeSession,
+  workspace: Workspace,
+  choice: RemovalChoice,
+  acknowledged: UnsavedWork | undefined,
+): Promise<void> {
+  const deletesFolder = choice !== "keep" && ownsFolder(session);
+  if (inTauri()) {
+    // The CLI must be gone before its folder is touched.
+    await invoke("stop_pty_session", { sessionId: session.id }).catch((error) => {
+      if (deletesFolder) throw toLifecycleError(error, "stopFailed");
+      warn("stopping the terminal")(error);
+    });
+    if (deletesFolder) {
+      await invoke("stop_git_watch", { sessionId: session.id }).catch(warn("stopping the watcher"));
+      await invoke("teardown_session_worktree", {
+        input: {
+          ...toRemovalTarget(session, workspace),
+          deleteBranch: choice === "deleteAll" && session.ownsBranch === true,
+          acknowledged: acknowledged ?? { dirty: 0, untracked: 0, unpushed: 0, detached: 0 },
+        },
+      });
+    }
+    await invoke("mark_deleted_items", {
+      sessionIds: [session.id],
+      workspaceIds: [],
+      sessionRefs: [{ sessionId: session.id, workspaceId: session.workspaceId }],
+      workspaceRefs: [],
+    }).catch(warn("recording the deletion"));
+    await invoke("remove_session_workdir", { sessionId: session.id }).catch(warn("forgetting the folder"));
+  }
+
+  const heir = ownsFolder(session) && !deletesFolder ? findFolderUser(session, []) : undefined;
+  if (heir) {
+    // Someone still works there, so the right to clean it up passes on.
+    useSessionStore.getState().updateSession(heir.id, {
+      isolation: "worktree",
+      ownsWorktree: true,
+      ownsBranch: session.ownsBranch && heir.branchName === session.branchName,
+    });
+  }
+  useSessionStore.getState().removeSession(session.id);
+}
+
+export interface RemovalFailure {
+  session: ClaudeSession;
+  error: LifecycleError;
+}
+
+/// Remove sessions one by one. A session whose folder could not be removed stays in the list.
+export async function removeSessions(
+  sessions: ClaudeSession[],
+  workspace: Workspace,
+  choice: RemovalChoice,
+  preflight: RemovalPreflight[],
+): Promise<RemovalFailure[]> {
+  const failures: RemovalFailure[] = [];
+  for (const session of sessions) {
+    const acknowledged = preflight.find((entry) => entry.sessionId === session.id)?.work;
+    try {
+      await removeOne(session, workspace, choice, acknowledged);
+    } catch (error) {
+      failures.push({ session, error: toLifecycleError(error) });
+    }
+  }
+  return failures;
+}
+
+export async function removeWorkspaceEntry(workspace: Workspace): Promise<void> {
+  if (inTauri()) {
+    await invoke("mark_deleted_items", {
+      sessionIds: [],
+      workspaceIds: [],
+      sessionRefs: [],
+      workspaceRefs: [{ workspaceId: workspace.id, path: workspace.path }],
+    }).catch(warn("recording the workspace deletion"));
+  }
+  useWorkspaceStore.getState().removeWorkspace(workspace.id);
+  if (useWorkspaceStore.getState().workspaces.length === 0) {
+    useWorkbenchStore.getState().resetWorkbenchMode();
+  }
+}
+
+// ── Missing folders ──────────────────────────────────────────
+
+export async function refreshMissingFolders(): Promise<void> {
+  if (!inTauri()) return;
+  const { sessions, setMissingFolderIds } = useSessionStore.getState();
+  const paths = [...new Set(sessions.map((session) => session.workdir))];
+  try {
+    const missing = new Set(await invoke<string[]>("find_missing_folders", { paths }));
+    setMissingFolderIds(sessions.filter((session) => missing.has(session.workdir)).map((session) => session.id));
+  } catch (error) {
+    warn("checking session folders")(error);
+  }
+}

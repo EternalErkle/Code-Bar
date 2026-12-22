@@ -260,13 +260,11 @@ pub fn run() {
             git::branch::git_branch_merge,
             git::branch::git_repo_info,
             // Git Worktree 管理
-            git::worktree::git_worktree_create,
-            git::worktree::git_worktree_remove,
-            git::worktree::git_worktree_list,
-            git::worktree::git_worktree_merge,
             git::worktree::setup_session_worktree,
             git::worktree::teardown_session_worktree,
-            git::worktree::prune_orphan_worktrees,
+            git::worktree::list_repo_options,
+            git::worktree::preflight_session_removal,
+            git::worktree::find_missing_folders,
             // PTY 终端
             pty::start_pty_session,
             pty::resolve_user_shell,
@@ -292,10 +290,9 @@ pub fn run() {
             ui_state::save_ui_state,
             ui_state::remove_ui_state,
             ui_state::reserve_session_id,
-            ui_state::recover_workspace_sessions,
             ui_state::bootstrap_workspace_sessions,
             ui_state::save_recovery_binding,
-            ui_state::backfill_workspace_session_bindings,
+            ui_state::take_state_notices,
             usage::refresh_runner_usage,
         ]);
 

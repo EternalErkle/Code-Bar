@@ -12,7 +12,7 @@ import {
 } from "../store/workspaceStore";
 import { useSessionStore, type ClaudeSession } from "../store/sessionStore";
 import { useSettingsStore, isGlassTheme } from "../store/settingsStore";
-import { useWorkbenchStore } from "../store/workbenchStore";
+import { RemoveSessionsDialog } from "./RemoveSessionsDialog";
 
 // ── 常量 ─────────────────────────────────────────────────────
 const SUMMARY_ROW_H = 34;
@@ -470,8 +470,7 @@ export function WorkspaceStack() {
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const bringToFront = useWorkspaceStore((s) => s.bringToFront);
-  const removeWorkspace = useWorkspaceStore((s) => s.removeWorkspace);
-  const removeSessionsByWorkspace = useSessionStore((s) => s.removeSessionsByWorkspace);
+  const [workspaceToRemove, setWorkspaceToRemove] = useState<Workspace | null>(null);
   const sorted = useWorkspacesSorted();
 
   const [expanded, setExpanded] = useState(false);
@@ -556,50 +555,6 @@ export function WorkspaceStack() {
     );
   }
 
-  const handleRemove = async (id: string) => {
-    const sessionsToRemove = useSessionStore
-      .getState()
-      .sessions
-      .filter((session) => session.workspaceId === id);
-    const workspace = workspaces.find((item) => item.id === id);
-
-    if ("__TAURI_INTERNALS__" in window) {
-      await invoke("mark_deleted_items", {
-        sessionIds: [],
-        workspaceIds: [],
-        sessionRefs: sessionsToRemove.map((session) => ({
-          sessionId: session.id,
-          workspaceId: session.workspaceId,
-        })),
-        workspaceRefs: workspace ? [{ workspaceId: id, path: workspace.path }] : [{ workspaceId: id }],
-      }).catch((e) => {
-        console.warn("[ui-state] mark deleted workspace failed:", e);
-      });
-    }
-
-    removeSessionsByWorkspace(id);
-    removeWorkspace(id);
-
-    if (workspaces.length === 1) {
-      useWorkbenchStore.getState().resetWorkbenchMode();
-    }
-
-    if (!("__TAURI_INTERNALS__" in window) || !workspace?.path) {
-      return;
-    }
-
-    sessionsToRemove.forEach((session: ClaudeSession) => {
-      if (!session.worktreePath || !session.branchName) return;
-
-      invoke("teardown_session_worktree", {
-        workdir: workspace.path,
-        worktreePath: session.worktreePath,
-        branch: session.branchName,
-      }).catch((e) => {
-        console.warn("[worktree] workspace teardown failed:", e);
-      });
-    });
-  };
   return (
     <div ref={rootRef} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {/* ── 标题栏 ── */}
@@ -670,6 +625,15 @@ export function WorkspaceStack() {
         </div>
       </div>
 
+      {workspaceToRemove && (
+        <RemoveSessionsDialog
+          workspace={workspaceToRemove}
+          sessions={useSessionStore.getState().sessions.filter((session) => session.workspaceId === workspaceToRemove.id)}
+          removeWorkspace
+          onClose={() => setWorkspaceToRemove(null)}
+        />
+      )}
+
       {/* ── 新建表单 ── */}
       <AnimatePresence>
         {showForm && (
@@ -715,7 +679,7 @@ export function WorkspaceStack() {
                   }
                   setExpanded(false);
                 }}
-                onRemove={() => handleRemove(ws.id)}
+                onRemove={() => setWorkspaceToRemove(ws)}
               />
             ))}
           </motion.div>

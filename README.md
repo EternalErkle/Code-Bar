@@ -94,6 +94,7 @@ Open a repo, create a session, and let Code Bar keep that task isolated in its o
 - Track session status: `idle` / `running` / `waiting` / `suspended` / `done` / `error`
 - Persist and recover sessions across restarts
 - Resume sessions using bound Claude Code / Codex provider session IDs when available
+- Run `headroom` and `mcp-search-console` once for all Claude sessions instead of once per session. The shared copies listen on `127.0.0.1` without a password while Code Bar runs
 
 ### Git worktree isolation
 

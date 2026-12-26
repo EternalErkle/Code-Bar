@@ -46,11 +46,19 @@ describe("suspending idle sessions", () => {
     expect(status("1")).toBe("suspended");
   });
 
+  it("suspends sessions that were reopened but never prompted", async () => {
+    const reopened = ["idle", "done", "error"].map((status) => session(status, { status, waitingReason: undefined }));
+    const { suspendIdleSessions, status } = await setup(reopened);
+    await suspendIdleSessions(NOW);
+    expect(reopened.map(({ id }) => status(id))).toEqual(["suspended", "suspended", "suspended"]);
+  });
+
   it("leaves sessions that cannot be resumed safely", async () => {
     const { suspendIdleSessions } = await setup([
       session("running", { status: "running" }),
       session("question", { waitingReason: "permission" }),
       session("unbound", { providerSessionId: undefined }),
+      session("new", { status: "idle", providerSessionId: undefined }),
     ]);
     await suspendIdleSessions(NOW);
     expect(stopped()).toEqual([]);

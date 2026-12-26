@@ -110,9 +110,10 @@ pub fn end_all_sessions(app: &tauri::AppHandle) {
     }
 }
 
-/// The only call into the PTY layer on exit.
+/// The only call into the PTY layer on exit. The shared servers go last: sessions use them.
 fn shutdown_sessions(app: &tauri::AppHandle) {
     crate::pty::shutdown_all(app);
+    app.state::<crate::shared_mcp::SharedServers>().stop_all();
 }
 
 /// The UI received the quit request and is now responsible for it.

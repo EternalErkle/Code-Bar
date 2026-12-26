@@ -19,6 +19,7 @@ mod session_files;
 mod session_activity;
 mod session_lifecycle;
 mod session_search;
+mod shared_mcp;
 mod state;
 mod tray;
 mod ui_state;
@@ -111,7 +112,8 @@ pub fn run() {
         .manage(window::WindowPrefs::default())
         .manage(quit::QuitState::default())
         .manage(attention::AttentionState::default())
-        .manage(tray::TraySessions::default());
+        .manage(tray::TraySessions::default())
+        .manage(shared_mcp::SharedServers::default());
 
     let builder = builder
         .setup(|app| {

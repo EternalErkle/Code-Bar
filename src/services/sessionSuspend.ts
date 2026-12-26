@@ -18,6 +18,13 @@ export function canSuspend(session: ClaudeSession): boolean {
     && hasNativeResumeBinding(session);
 }
 
+/// Like `canSuspend`, for sessions whose process the backend reported as idle. One that was
+/// only reopened keeps its old status until its first prompt, so "waiting" is not required.
+function canAutoSuspend(session: ClaudeSession): boolean {
+  if (session.status === "waiting") return canSuspend(session);
+  return session.status !== "running" && session.status !== "suspended" && hasNativeResumeBinding(session);
+}
+
 export async function suspendSession(sessionId: string, generation?: number) {
   // Set first: the exit event of a suspended session must not mark it as done.
   useSessionStore.getState().updateSession(sessionId, { status: "suspended" });
@@ -41,7 +48,7 @@ export async function suspendIdleSessions(now = Date.now()) {
   const idle = await invoke<IdleSession[]>("list_idle_sessions", { minIdleSecs: minutes * 60 });
   await Promise.all(idle.map(({ sessionId, generation }) => {
     const session = useSessionStore.getState().sessions.find((item) => item.id === sessionId);
-    if (!session || !canSuspend(session) || sessionId === visibleId()) return;
+    if (!session || !canAutoSuspend(session) || sessionId === visibleId()) return;
     if (now - (lastVisibleAt.get(sessionId) ?? 0) < minutes * 60_000) return;
     return suspendSession(sessionId, generation);
   }));

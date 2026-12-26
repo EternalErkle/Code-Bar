@@ -648,6 +648,29 @@ fn denied_servers(config: &CliConfig, project: &Project, session_id: &str, runne
         .collect())
 }
 
+/// Entries of the user's own configuration that the session would start. A name that another
+/// source declares too is left out, because Claude may be meant to use that one.
+fn user_servers(
+    config: &CliConfig,
+    project: &Project,
+    session_id: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let denied = denied_servers(config, project, session_id, "claude-code")?;
+    let known = known_servers(config, project, Some(session_id))?;
+    let mut claude = read_json(&config.claude_json)?.unwrap_or_default();
+    let mut servers = match claude["mcpServers"].take() {
+        serde_json::Value::Object(servers) => servers,
+        _ => return Ok(Default::default()),
+    };
+    servers.retain(|name, _| {
+        !denied.contains(name)
+            && known
+                .iter()
+                .any(|server| server.runner == "claude-code" && server.name == *name && server.sources == ["user"])
+    });
+    Ok(servers)
+}
+
 #[tauri::command]
 pub async fn list_mcp_servers(app: tauri::AppHandle, project_id: String) -> Result<Vec<McpServer>> {
     known_servers(&CliConfig::from_env()?, &Project::load(&app, &project_id)?, None)
@@ -803,6 +826,47 @@ fn launch_settings_path(root: &Path, session_id: &str) -> Result<PathBuf> {
         return Err(error("invalidName", session_id));
     }
     Ok(root.join(LAUNCH_DIR).join(format!("{session_id}.json")))
+}
+
+/// Write the entries that replace the user's for this session and return the flag for them.
+fn mcp_override_argument(
+    root: &Path,
+    session_id: &str,
+    entries: serde_json::Map<String, serde_json::Value>,
+) -> Result<String> {
+    let path = launch_settings_path(root, session_id)?.with_extension("mcp.json");
+    fs::create_dir_all(root.join(LAUNCH_DIR)).map_err(|e| io_error(root, e))?;
+    write_atomically(&path, &serde_json::json!({ "mcpServers": entries }).to_string())
+        .map_err(|e| error("io", e))?;
+    // As two arguments, the flag would also take the values that follow it.
+    let argument = format!("--mcp-config={}", path.display());
+    if !is_safe_argument(&argument) {
+        return Err(error("unsafePath", argument));
+    }
+    Ok(argument)
+}
+
+/// Point a Claude session at the shared MCP servers. Without the flag, the session starts its
+/// own servers, so a failure here costs memory and nothing else.
+fn share_mcp_servers(app: &tauri::AppHandle, project_id: &str, session_id: &str, args: &mut Vec<String>) {
+    use tauri::Manager;
+
+    if args.iter().any(|arg| arg.starts_with("--mcp-config") || arg == "--strict-mcp-config") {
+        return;
+    }
+    let argument = || -> Result<Option<String>> {
+        let project = Project::load(app, project_id)?;
+        let servers = user_servers(&CliConfig::from_env()?, &project, session_id)?;
+        let entries = app.state::<crate::shared_mcp::SharedServers>().overrides(&servers);
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        mcp_override_argument(&project_root(app, project_id)?, session_id, entries).map(Some)
+    };
+    match argument() {
+        Ok(argument) => args.splice(0..0, argument).for_each(drop),
+        Err(e) => eprintln!("[projects] sharing MCP servers failed: {} {}", e.code, e.detail),
+    }
 }
 
 fn prepare(
@@ -968,6 +1032,9 @@ pub fn apply_to_launch(
     let (Some(project_id), "claude-code" | "codex") = (project_id, runner_type) else {
         return;
     };
+    if runner_type == "claude-code" {
+        share_mcp_servers(app, &project_id, session_id, args);
+    }
     let prepared = prepare_launch(app, &project_id, session_id, runner_type).and_then(|launch| {
         let own_settings = args.iter().any(|arg| arg == "--settings" || arg.starts_with("--settings="));
         if launch.has_settings && own_settings {
@@ -1562,6 +1629,11 @@ mod tests {
         };
         // The default passes nothing at all.
         assert_eq!(settings_of(&project), serde_json::json!({}));
+        let shareable = |project: &Project| -> Vec<String> {
+            let servers = user_servers(&config(&temp), project, "1").expect("servers");
+            servers.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(shareable(&project), ["docs"]);
 
         project.mcp_servers = Some(vec!["claude-code:docs".into(), "claude-code:claude.ai Gmail".into(), "codex:web".into()]);
         let settings = settings_of(&project);
@@ -1579,8 +1651,12 @@ mod tests {
         let codex = prepare(&root, &project, "1", "codex", &config(&temp)).expect("codex");
         assert_eq!(codex.args, ["-c", "mcp_servers.docs.enabled=false"]);
 
+        temp.file("worktree/.mcp.json", r#"{"mcpServers":{"docs":{"command":"y"}}}"#);
+        assert!(shareable(&project).is_empty(), "the branch declares its own");
+        temp.file("worktree/.mcp.json", "{}");
         project.mcp_servers = Some(vec![]);
         assert_eq!(settings_of(&project)["disableClaudeAiConnectors"], true);
+        assert!(shareable(&project).is_empty(), "turned off for the project");
     }
 
     #[test]
